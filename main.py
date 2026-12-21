@@ -406,6 +406,8 @@ class MainApp(QMainWindow):
         QTimer.singleShot(50, self._deferred_startup_init)
 
     def _deferred_startup_init(self):
+        if getattr(self, "_closing", False) or self.ui_eq is not None:
+            return
         self.builder.init_deferred_ui()
 
         # 3. Restaurare setări și stări pentru EQ
@@ -424,7 +426,6 @@ class MainApp(QMainWindow):
             self.ui_eq.update_theme_colors(colors)
         if hasattr(self.ui_settings, 'update_theme_colors'):
             self.ui_settings.update_theme_colors(colors)
-        self._refresh_statistics_panel()
             
         print("DEBUG: Deferred UI (EQ & Settings) initialized successfully.")
 

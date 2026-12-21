@@ -1,9 +1,7 @@
 import os
 import hashlib
-import mutagen
 import re
 import unicodedata
-from mutagen.easyid3 import EasyID3
 from PyQt6.QtGui import QImage, QPixmap
 from PyQt6.QtCore import Qt, QSaveFile, QIODevice
 
@@ -124,7 +122,8 @@ class PlaylistScanner:
         ext = os.path.splitext(filename)[1].lower()
 
         try:
-            audio = mutagen.File(filepath)
+            from mutagen import File
+            audio = File(filepath)
             if audio:
                 if audio.info:
                     duration_seconds = audio.info.length
@@ -327,7 +326,8 @@ class PlaylistScanner:
     def _embedded_image(filepath):
         filepath = PlaylistScanner.resolve_audio_path(filepath)
         try:
-            audio = mutagen.File(filepath)
+            from mutagen import File
+            audio = File(filepath)
             art_data = None
             if audio and audio.tags:
                 if hasattr(audio.tags, 'getall'): 
@@ -462,7 +462,8 @@ class PlaylistScanner:
     @staticmethod
     def _get_audio_duration(filepath):
         try:
-            audio = mutagen.File(filepath)
+            from mutagen import File
+            audio = File(filepath)
             if audio and audio.info and getattr(audio.info, 'length', 0):
                 return float(audio.info.length)
         except:
@@ -711,7 +712,8 @@ class PlaylistScanner:
                 if cancelled and cancelled():
                     return []
                 try:
-                    audio = mutagen.File(p)
+                    from mutagen import File
+                    audio = File(p)
                     d = float(audio.info.length) if audio and audio.info and getattr(audio.info, 'length', 0) else 0.0
                 except:
                     d = 0.0

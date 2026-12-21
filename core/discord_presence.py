@@ -4,26 +4,12 @@ import time
 
 from PyQt6.QtCore import QObject, pyqtSignal
 
-from core.discord_artwork_lookup import DiscordArtworkLookup
 
 # ID-ul aplicatiei Discord sub care ruleaza Rich Presence in mod implicit, ca
 # functia sa mearga fara nicio configurare. Nu e un secret: orice aplicatie care
 # foloseste Rich Presence il trimite catre Discord de la fiecare utilizator.
 # Secretele (client secret, bot token) nu apar nicaieri in proiect.
 DEFAULT_DISCORD_CLIENT_ID = "1489916708696232097"
-
-try:
-    from pypresence import Presence
-    HAS_DISCORD_RPC = True
-except ImportError:
-    Presence = None
-    HAS_DISCORD_RPC = False
-
-try:
-    from pypresence.types import ActivityType
-except ImportError:
-    ActivityType = None
-
 
 class DiscordPresenceManager(QObject):
     artwork_resolved = pyqtSignal(int, str)
@@ -61,7 +47,11 @@ class DiscordPresenceManager(QObject):
         self._last_error_log = ""
         self._artwork_lookup_generation = 0
         self._resolved_large_image = ""
-        self._artwork_lookup = DiscordArtworkLookup()
+        self._presence_class = None
+        self._activity_type = None
+        self._artwork_lock = threading.Lock()
+        self._pending_artwork = None
+        self._artwork_running = False
         self.artwork_resolved.connect(self._on_artwork_resolved)
 
         # The actual Discord connect/update/clear calls are blocking IPC and
@@ -70,12 +60,14 @@ class DiscordPresenceManager(QObject):
         # client could freeze the UI. They now run on this single background
         # thread instead; the main thread only ever enqueues commands.
         self._command_queue = queue.Queue()
-        self._worker_thread = threading.Thread(target=self._worker_loop, name="DiscordPresenceWorker", daemon=True)
-        self._worker_thread.start()
-
+        self._worker_thread = None
+        self._closed = False
         self.refresh_from_settings()
 
     def refresh_from_settings(self):
+        if self._closed:
+            return
+        was_enabled = self.enabled
         new_enabled = self.settings.value("discord_presence_enabled", False, type=bool)
         new_client_id = str(
             self.settings.value("discord_client_id", DEFAULT_DISCORD_CLIENT_ID, type=str)
@@ -99,19 +91,30 @@ class DiscordPresenceManager(QObject):
         self.pause_small_image_key = new_pause_small_image_key or self.DEFAULT_PAUSE_ICON_URL
         self.activity_type = new_activity_type if new_activity_type in {"playing", "listening"} else self.DEFAULT_ACTIVITY_TYPE
         self.pause_behavior = new_pause_behavior if new_pause_behavior in {"show_paused_position", "keep_running_timer", "hide_presence"} else self.DEFAULT_PAUSE_BEHAVIOR
-        self.enabled = bool(new_enabled) and HAS_DISCORD_RPC and bool(self.client_id)
+        if new_enabled and self._presence_class is None:
+            try:
+                from pypresence import Presence
+                self._presence_class = Presence
+                from pypresence.types import ActivityType
+                self._activity_type = ActivityType
+            except ImportError:
+                pass
+        self.enabled = bool(new_enabled and self._presence_class and self.client_id)
 
         if reconnect_needed:
             self._enqueue_command("disconnect")
 
         if not self.enabled:
-            if new_enabled and not HAS_DISCORD_RPC:
+            if new_enabled and self._presence_class is None:
                 self._log_debug("pypresence is not installed; Discord Rich Presence is disabled.")
             elif new_enabled and not self.client_id:
                 self._log_debug("Discord Rich Presence is enabled, but no client ID is configured.")
+            self._artwork_lookup_generation += 1
             self.clear()
             return
 
+        if not was_enabled:
+            self._start_artwork_lookup_if_needed(self._artwork_lookup_generation)
         self._request_publish()
 
     def update_metadata(self, title, artist, album, art_path, duration=0, track_path="", is_playing=None, elapsed=0):
@@ -146,7 +149,9 @@ class DiscordPresenceManager(QObject):
         self._enqueue_command("shutdown")
         # Give the worker a short window to actually clear/close the Discord
         # connection before the app exits, but never block shutdown forever.
-        self._worker_thread.join(timeout=1.5)
+        self._closed = True
+        if self._worker_thread:
+            self._worker_thread.join(timeout=1.5)
 
     def _build_payload(self):
         if not self.title and not self.artist:
@@ -206,6 +211,7 @@ class DiscordPresenceManager(QObject):
         return "Paused"
 
     def _get_activity_type_value(self):
+        ActivityType = self._activity_type
         if ActivityType is None:
             return 0 if self.activity_type == "playing" else 2
         try:
@@ -223,24 +229,39 @@ class DiscordPresenceManager(QObject):
         return f"{minutes:02d}:{secs:02d}"
 
     def _start_artwork_lookup_if_needed(self, generation):
-        if not self.online_artwork_enabled:
+        if self._closed or not self.enabled or not self.online_artwork_enabled:
             return
         if self._is_remote_url(self.large_image_key):
             return
         if not self.artist or (not self.album and not self.title):
             return
 
-        title = self.title
-        artist = self.artist
-        album = self.album
+        # At most one request in progress and one pending, even on rapid skips.
+        with self._artwork_lock:
+            self._pending_artwork = (generation, self.title, self.artist, self.album)
+            if self._artwork_running:
+                return
+            self._artwork_running = True
+        threading.Thread(target=self._resolve_artwork, name="DiscordArtworkLookup", daemon=True).start()
 
-        def worker():
-            resolved = self._artwork_lookup.resolve(title=title, artist=artist, album=album) or ""
-            if generation == self._artwork_lookup_generation:
-                self.artwork_resolved.emit(generation, resolved)
-
-        thread = threading.Thread(target=worker, name="DiscordArtworkLookup", daemon=True)
-        thread.start()
+    def _resolve_artwork(self):
+        while True:
+            with self._artwork_lock:
+                request = self._pending_artwork
+                self._pending_artwork = None
+                if not request or self._closed:
+                    self._artwork_running = False
+                    return
+            generation, title, artist, album = request
+            if generation != self._artwork_lookup_generation:
+                continue
+            try:
+                from core.discord_artwork_lookup import DiscordArtworkLookup
+                resolved = DiscordArtworkLookup().resolve(title=title, artist=artist, album=album)
+                if generation == self._artwork_lookup_generation and not self._closed:
+                    self.artwork_resolved.emit(generation, resolved or "")
+            except Exception as error:
+                self._log_debug(f"Artwork lookup failed: {error}")
 
     def _on_artwork_resolved(self, generation, artwork_url):
         if generation != self._artwork_lookup_generation:
@@ -335,6 +356,13 @@ class DiscordPresenceManager(QObject):
         self._enqueue_command("publish", payload)
 
     def _enqueue_command(self, kind, payload=None):
+        if self._closed:
+            return
+        if self._worker_thread is None:
+            if kind != "publish":
+                return
+            self._worker_thread = threading.Thread(target=self._worker_loop, name="DiscordPresenceWorker", daemon=True)
+            self._worker_thread.start()
         self._command_queue.put((kind, payload))
 
     def _worker_loop(self):
@@ -355,13 +383,13 @@ class DiscordPresenceManager(QObject):
                 self._worker_publish(payload)
 
     def _worker_ensure_connection(self):
-        if not self.enabled or not HAS_DISCORD_RPC:
+        if not self.enabled or self._presence_class is None:
             return False
         if self.connected and self.rpc is not None:
             return True
 
         try:
-            self.rpc = Presence(self.client_id)
+            self.rpc = self._presence_class(self.client_id)
             self.rpc.connect()
             self.connected = True
             return True

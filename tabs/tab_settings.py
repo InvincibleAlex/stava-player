@@ -1,5 +1,4 @@
 import os
-import platform
 import sys
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QComboBox, QGroupBox, QFormLayout, QPushButton, QSizePolicy, QScrollArea, QFrame,
                              QLineEdit, QCheckBox, QSpinBox, QDoubleSpinBox, QMenu, QStackedWidget, QGraphicsOpacityEffect)
@@ -444,7 +443,7 @@ class SettingsTab(QWidget):
         info_grid.setVerticalSpacing(8)
 
         # Versiunile bibliotecilor sunt citite dinamic, cu fallback daca lipsesc.
-        versions = self._collect_library_versions()
+        self._info_pending = True
 
         self._info_label_widgets = []
         self._info_value_widgets = []
@@ -461,17 +460,17 @@ class SettingsTab(QWidget):
         audio_ext = ", ".join(ext.lstrip(".") for ext in PlaylistScanner.AUDIO_EXT)
         cue_ext = ", ".join(ext.lstrip(".") for ext in PlaylistScanner.CUE_EXT)
 
-        add_info_row("Versiune:", "1.8.0")
-        add_info_row("Runtime:", f"Python {platform.python_version()} • {platform.system()} {platform.release()}")
-        add_info_row("Interfață:", f"PyQt {versions['pyqt']} (Qt {versions['qt']})")
+        add_info_row("Versiune:", "1.9.0")
+        self._version_runtime = add_info_row("Runtime:", "")
+        self._version_qt = add_info_row("Interfață:", "")
         add_info_row("Bibliotecă audio:", "BASS (un4seen) — bass.dll / libbass")
         add_info_row("Extensii audio:", "BASS_FX (tempo, reverb) • BASSFLAC (FLAC) • BASS_VST (plugin-uri VST)")
         add_info_row("Plugin VST:", "Wider — extindere stereo")
         add_info_row("Formate redate:", f"{audio_ext} (+ playlist-uri {cue_ext})")
-        add_info_row("Metadata / tag-uri:", f"Mutagen {versions['mutagen']}")
-        add_info_row("Procesare imagini:", f"Pillow {versions['pillow']}")
-        add_info_row("Discord:", f"pypresence {versions['pypresence']}")
-        add_info_row("Bază de date:", f"SQLite {versions['sqlite']} (bibliotecă, statistici, cozi)")
+        self._version_mutagen = add_info_row("Metadata / tag-uri:", "")
+        self._version_pillow = add_info_row("Procesare imagini:", "")
+        self._version_discord = add_info_row("Discord:", "")
+        self._version_sqlite = add_info_row("Bază de date:", "")
 
         self.lbl_info_licenses_title = QLabel("Licențe și atribuiri")
         self.lbl_info_licenses = QLabel(
@@ -768,9 +767,27 @@ class SettingsTab(QWidget):
         scroll.setWidget(host)
         return page
 
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self.group_statistics.isVisibleTo(self):
+            self.statistics_refresh_requested.emit()
+
+    def _populate_info_versions(self):
+        import platform
+        versions = self._collect_library_versions()
+        self._version_runtime.setText(f"Python {platform.python_version()} • {platform.system()} {platform.release()}")
+        self._version_qt.setText(f"PyQt {versions['pyqt']} (Qt {versions['qt']})")
+        self._version_mutagen.setText(f"Mutagen {versions['mutagen']}")
+        self._version_pillow.setText(f"Pillow {versions['pillow']}")
+        self._version_discord.setText(f"pypresence {versions['pypresence']}")
+        self._version_sqlite.setText(f"SQLite {versions['sqlite']} (bibliotecă, statistici, cozi)")
+        self._info_pending = False
+
     def _open_settings_section(self, section_key):
         if section_key not in self.section_pages:
             return
+        if section_key == "info" and self._info_pending:
+            self._populate_info_versions()
         self._current_section_key = section_key
         def switch():
             self.lbl_section_title.setText(self.section_titles.get(section_key, "Settings"))

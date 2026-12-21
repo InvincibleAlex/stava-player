@@ -393,7 +393,9 @@ class PlaybackController:
 
     def _notify_statistics_changed(self):
         try:
-            self.main._refresh_statistics_panel()
+            settings = getattr(self.main, "ui_settings", None)
+            if settings and settings.group_statistics.isVisible():
+                self.main._refresh_statistics_panel()
         except Exception:
             pass
 

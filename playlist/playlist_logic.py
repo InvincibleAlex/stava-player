@@ -7,7 +7,6 @@ from PyQt6.QtGui import QImage
 from PyQt6.QtCore import Qt
 from audio.audio_engine import AudioEngine # Pentru unpack static
 from core.utils import get_cache_root
-import mutagen
 
 class _LookupCache(OrderedDict):
     """UI-thread cache for values that can be read back from disk or SQLite."""
@@ -246,7 +245,8 @@ class PlaylistLogic:
     def _extract_embedded_lyrics(self, filepath):
         """ Extrage versurile din tag-uri folosind Mutagen """
         try:
-            audio = mutagen.File(filepath)
+            from mutagen import File
+            audio = File(filepath)
             if not audio: return None
             
             # FLAC / Vorbis (Ogg)

@@ -2,8 +2,6 @@ from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QStackedWidget, Q
 from PyQt6.QtCore import Qt
 
 from tabs.tab_player import PlayerTab
-from tabs.tab_eq import EqTab
-from tabs.tab_settings import SettingsTab
 from playlist.tab_playlist import PlaylistTab
 from ui.ui_navbar import NavBar
 
@@ -85,6 +83,9 @@ class MainWindowBuilder:
 
     def init_deferred_ui(self):
         """ Crează tab-urile ascunse (Lazy Loading) """
+        from tabs.tab_eq import EqTab
+        from tabs.tab_settings import SettingsTab
+
         self.main.ui_eq = EqTab()
         self.main.ui_settings = SettingsTab()
 
