@@ -5,7 +5,7 @@ import re
 import unicodedata
 from mutagen.easyid3 import EasyID3
 from PyQt6.QtGui import QImage, QPixmap
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QSaveFile, QIODevice
 
 class PlaylistScanner:
     AUDIO_EXT = ('.mp3', '.flac', '.wav', '.ogg', '.m4a')
@@ -17,10 +17,12 @@ class PlaylistScanner:
     _cue_cache = {}
 
     @staticmethod
-    def get_all_songs_recursive(root_folder):
+    def get_all_songs_recursive(root_folder, cancelled=None, onerror=None):
         songs = []
-        for root, dirs, files in os.walk(root_folder):
-            cue_tracks, cue_sources = PlaylistScanner._get_cue_tracks_for_folder(root)
+        for root, dirs, files in os.walk(root_folder, onerror=onerror):
+            if cancelled and cancelled():
+                return []
+            cue_tracks, cue_sources = PlaylistScanner._get_cue_tracks_for_folder(root, files)
             songs.extend([t['virtual_path'] for t in cue_tracks])
 
             # Collect actual audio files in folder (excluding cue sources)
@@ -34,7 +36,7 @@ class PlaylistScanner:
                     audio_files.append(full_path)
 
             # Filter out full-source files when folder contains split tracks (heuristic)
-            audio_files = PlaylistScanner._filter_out_full_sources(audio_files)
+            audio_files = PlaylistScanner._filter_out_full_sources(audio_files, cancelled)
             songs.extend(audio_files)
         songs.sort() # 🔥 IMPORTANT: Sortăm pentru a avea o coadă stabilă în MainApp
         return songs
@@ -241,7 +243,7 @@ class PlaylistScanner:
             return None
 
     @staticmethod
-    def cache_artwork(filepath, cache_dir, small_cache_dir=None):
+    def cache_artwork(filepath, cache_dir, small_cache_dir=None, *, fallback_cache=None, refresh=False, cancelled=None):
         """ 
         Extrage artwork-ul, îl redimensionează la max 1200x1200px și îl salvează în cache.
         Returnează (large_path, small_path).
@@ -259,69 +261,49 @@ class PlaylistScanner:
                 small_path = os.path.join(small_cache_dir, f"{file_hash}_small.jpg")
             
             # 1. Verificăm dacă există deja ambele
-            has_large = os.path.exists(large_path)
-            has_small = small_path and os.path.exists(small_path)
+            has_large = not refresh and os.path.exists(large_path)
+            has_small = not refresh and small_path and os.path.exists(small_path)
             
             if has_large and (not small_cache_dir or has_small):
                 return large_path, small_path
 
-            # Extragem datele brute
-            art_data = None
-            
-            # Optimizare: Dacă avem deja imaginea mare, o folosim pe aia ca sursă
-            if has_large:
-                img = QImage(large_path)
-            else:
-                # Altfel citim din fișierul audio
-                audio = mutagen.File(source_path)
-                if audio and audio.tags:
-                    if hasattr(audio.tags, 'getall'): # ID3
-                        for key in audio.tags.keys():
-                            if 'APIC' in key:
-                                art_data = audio.tags[key].data
-                                break
-                    elif hasattr(audio, 'pictures') and audio.pictures: # FLAC
-                        art_data = audio.pictures[0].data
-                
-                if art_data:
-                    img = QImage.fromData(art_data)
+            img = QImage(large_path) if has_large else PlaylistScanner._embedded_image(source_path)
+            if img.isNull():
+                folder = os.path.dirname(source_path)
+                if fallback_cache is not None and folder in fallback_cache:
+                    img = fallback_cache[folder]
                 else:
-                    # Dacă nu avem embedded art pentru fișierul curent, încercăm să găsim
-                    # artwork embedded în oricare alt fișier audio din același folder.
-                    img = QImage()
-                    try:
-                        parent_dir = os.path.dirname(source_path)
-                        for other in sorted(os.listdir(parent_dir)):
-                            other_path = os.path.join(parent_dir, other)
-                            if not other.lower().endswith(PlaylistScanner.AUDIO_EXT):
-                                continue
-                            if other_path == source_path:
-                                continue
-                            pix = PlaylistScanner._extract_embedded_art(other_path)
-                            if pix:
-                                img = pix.toImage()
+                    for name in sorted(os.listdir(folder)):
+                        if cancelled and cancelled():
+                            return None, None
+                        other = os.path.join(folder, name)
+                        if other != source_path and name.lower().endswith(PlaylistScanner.AUDIO_EXT):
+                            img = PlaylistScanner._embedded_image(other)
+                            if not img.isNull():
                                 break
-                    except:
-                        img = QImage()
                     if img.isNull():
-                        external_image_path = PlaylistScanner._find_external_art_image(os.path.dirname(source_path))
-                        if external_image_path:
-                            img = QImage(external_image_path)
-            
+                        external = PlaylistScanner._find_external_art_image(folder)
+                        if external:
+                            img = QImage(external)
+                    if fallback_cache is not None:
+                        # Fișierele sunt sortate. Reținem inclusiv absența unei coperte.
+                        fallback_cache.clear()
+                        fallback_cache[folder] = img
+
             if not img.isNull():
                 # Save Large (dacă nu există)
                 if not has_large:
                     if img.width() > 1200 or img.height() > 1200:
                         img_large = img.scaled(1200, 1200, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-                        img_large.save(large_path, "JPG", 90)
+                        PlaylistScanner._save_image(img_large, large_path)
                     else:
-                        img.save(large_path, "JPG", 90)
+                        PlaylistScanner._save_image(img, large_path)
                 
                 # Save Small (52x52)
                 if small_cache_dir and not has_small:
                     # Scalăm la 52x52 (IgnoreAspectRatio pentru a umple pătratul, bun pentru blur background)
                     img_small = img.scaled(52, 52, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
-                    img_small.save(small_path, "JPG", 90)
+                    PlaylistScanner._save_image(img_small, small_path)
                     
                 return large_path, small_path
                 
@@ -329,7 +311,20 @@ class PlaylistScanner:
         return None, None
 
     @staticmethod
+    def _save_image(image, path):
+        output = QSaveFile(path)
+        if not output.open(QIODevice.OpenModeFlag.WriteOnly):
+            raise OSError(output.errorString())
+        if not image.save(output, "JPG", 90) or not output.commit():
+            raise OSError(output.errorString())
+
+    @staticmethod
     def _extract_embedded_art(filepath):
+        image = PlaylistScanner._embedded_image(filepath)
+        return QPixmap.fromImage(image) if not image.isNull() else None
+
+    @staticmethod
+    def _embedded_image(filepath):
         filepath = PlaylistScanner.resolve_audio_path(filepath)
         try:
             audio = mutagen.File(filepath)
@@ -344,11 +339,10 @@ class PlaylistScanner:
                     art_data = audio.pictures[0].data
             
             if art_data:
-                img = QImage.fromData(art_data)
-                if not img.isNull():
-                    return QPixmap.fromImage(img)
-        except: pass
-        return None
+                return QImage.fromData(art_data)
+        except Exception:
+            pass
+        return QImage()
 
     @staticmethod
     def is_cue_virtual_path(filepath):
@@ -659,11 +653,11 @@ class PlaylistScanner:
         return resolved_tracks
 
     @staticmethod
-    def _get_cue_tracks_for_folder(folder_path):
+    def _get_cue_tracks_for_folder(folder_path, filenames=None):
         cue_tracks = []
         cue_sources = set()
         try:
-            items = sorted(os.listdir(folder_path))
+            items = sorted(filenames if filenames is not None else os.listdir(folder_path))
         except:
             return cue_tracks, cue_sources
 
@@ -701,7 +695,7 @@ class PlaylistScanner:
         return None
 
     @staticmethod
-    def _filter_out_full_sources(file_paths):
+    def _filter_out_full_sources(file_paths, cancelled=None):
         """
         Heuristic: dacă există un fișier audio a cărui durată e aproximativ egală cu suma duratelor celorlalte
         fișiere din același folder (p.ex. un album FLAC și track-urile separate WAV), eliminăm fișierul lung
@@ -714,6 +708,8 @@ class PlaylistScanner:
             durations = {}
             total = 0.0
             for p in file_paths:
+                if cancelled and cancelled():
+                    return []
                 try:
                     audio = mutagen.File(p)
                     d = float(audio.info.length) if audio and audio.info and getattr(audio.info, 'length', 0) else 0.0

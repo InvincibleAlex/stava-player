@@ -4,29 +4,18 @@ import os
 class DatabaseManager:
     def __init__(self, cache_dir, db_name="stava_library.db"):
         self.db_path = os.path.join(cache_dir, db_name)
-        self.conn = None
-        self._in_manual_transaction = False
-        self.connect()
+        self.conn = self.open_connection()
+        self.create_tables()
 
-    def connect(self):
-        """ Stabilește conexiunea la SQLite """
-        try:
-            # check_same_thread=False permite accesul din mai multe thread-uri (UI + Scanner)
-            # timeout=30.0 așteaptă până la 30 secunde dacă DB e blocată de scriere (evită erorile "Database is locked")
-            self.conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=30.0)
-            
-            # Returnăm rezultatele ca dicționare (row['title']) în loc de tupluri (row[0])
-            self.conn.row_factory = sqlite3.Row 
-            
-            # 🔥 OPTIMIZARE MAJORĂ: Write-Ahead Logging + Synchronous Normal
-            self.conn.execute("PRAGMA journal_mode=WAL;")
-            self.conn.execute("PRAGMA synchronous=NORMAL;")
-            self.conn.execute("PRAGMA cache_size=-8000;")  # 8MB cache (negativ = KB)
-            self.conn.execute("PRAGMA temp_store=MEMORY;")
-            
-            self.create_tables()
-        except Exception as e:
-            print(f"Database Connection Error: {e}")
+    def open_connection(self):
+        # Fiecare fir deschide și închide propria conexiune.
+        conn = sqlite3.connect(self.db_path, timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA cache_size=-8000")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        return conn
 
     def create_tables(self):
         """ Crearea tabelelor pentru Foldere și Piese """
@@ -104,20 +93,14 @@ class DatabaseManager:
         self.execute("CREATE INDEX IF NOT EXISTS idx_skip_count ON songs(skip_count DESC);")
         self.execute("CREATE INDEX IF NOT EXISTS idx_last_played ON songs(last_played DESC);")
 
+        self.execute("CREATE INDEX IF NOT EXISTS idx_folder_duration ON songs(path COLLATE NOCASE, duration)")
+        self.execute("CREATE INDEX IF NOT EXISTS idx_title_nocase ON songs(title COLLATE NOCASE)")
+
     def execute(self, query, params=()):
-        """ Execută o comandă (INSERT, UPDATE, DELETE, CREATE) """
-        try:
-            if self._in_manual_transaction:
-                # O tranzacție manuală e deschisă (begin_transaction) - NU facem
-                # auto-commit per apel, altfel anulăm batching-ul (fiecare rând ar
-                # deveni propriul lui commit pe disc).
-                return self.conn.execute(query, params)
-            with self.conn: # Auto-commit
-                cursor = self.conn.execute(query, params)
-                return cursor
-        except Exception as e:
-            print(f"DB Execute Error: {query} | {e}")
-            return None
+        if self.conn.in_transaction:
+            return self.conn.execute(query, params)
+        with self.conn:
+            return self.conn.execute(query, params)
 
     def fetch_all(self, query, params=()):
         """ Returnează toate rezultatele unei interogări (SELECT) - fără overhead tranzacții """
@@ -137,28 +120,18 @@ class DatabaseManager:
             print(f"DB Fetch Error: {query} | {e}")
             return None
         
-    def begin_transaction(self):
-        """ Începe o tranzacție manuală (pentru bulk inserts) """
-        self.conn.execute("BEGIN TRANSACTION")
-        self._in_manual_transaction = True
-
-    def commit_transaction(self):
-        """ Comite tranzacția manuală """
-        self._in_manual_transaction = False
-        self.conn.commit()
-
     def save_queue(self, queue_name, paths):
-        """ Salvează o coadă ordonată (queue/shuffled_queue) într-un singur commit. """
-        self.begin_transaction()
-        try:
-            self.execute("DELETE FROM queue_state WHERE queue_name = ?", (queue_name,))
-            for i, path in enumerate(paths):
-                self.execute(
+        self.save_queues({queue_name: paths})
+
+    def save_queues(self, queues):
+        # O eroare la inserare restaurează ambele cozi.
+        with self.conn:
+            for name, paths in queues.items():
+                self.conn.execute("DELETE FROM queue_state WHERE queue_name = ?", (name,))
+                self.conn.executemany(
                     "INSERT INTO queue_state (queue_name, position, path) VALUES (?, ?, ?)",
-                    (queue_name, i, path)
+                    ((name, index, path) for index, path in enumerate(paths)),
                 )
-        finally:
-            self.commit_transaction()
 
     def load_queue(self, queue_name):
         """ Returnează coada salvată (listă de căi, în ordine) """

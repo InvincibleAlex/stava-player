@@ -854,6 +854,7 @@ class MainApp(QMainWindow):
     def closeEvent(self, event):
         self._closing = True
         self.timer.stop()
+        self.ui_playlist.shutdown_scanner()
         if getattr(self, 'ui_eq', None):
             self.ui_eq.force_restore_true_values_for_save()
         if hasattr(self, 'playback'):

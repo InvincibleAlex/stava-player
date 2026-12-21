@@ -54,6 +54,8 @@ class PlaylistTab(QWidget):
 
         # Thread-ul de scanare
         self.scanner_thread = None
+        self._pending_scan = None
+        QApplication.instance().aboutToQuit.connect(self.shutdown_scanner)
         self._active_scan_root = None
         self._mouse_nav_locked = False
         self._mouse_nav_filter_installed = False
@@ -534,47 +536,68 @@ class PlaylistTab(QWidget):
                 self.ui.header.set_compact(True)
             
             if self.stack.currentIndex() == 1:
-                self.view_manager.load_directory_view(folder)
+                self.view_manager.locate_track(folder, "")
 
     def rescan_library(self):
         """ Apelat manual din meniu """
         if not self.logic.library_root: return
-        scan_root = self._current_rescan_root()
-        
-        # 1. Oprim scanarea curentă (dacă există) pentru a nu avea conflicte la DB
-        if self.scanner_thread and self.scanner_thread.isRunning():
-            self.scanner_thread.stop()
-            self.scanner_thread.wait()
-            
-        # 2. Ștergem tot (DB + Cache + Memorie)
-        is_full_rescan = os.path.normcase(os.path.normpath(scan_root)) == os.path.normcase(os.path.normpath(self.logic.library_root))
-        if is_full_rescan:
-            self.logic.hard_reset_library()
-        else:
-            self.logic.invalidate_scan_scope(scan_root)
-        
-        # 3. Pornim scanarea de la zero
-        self.start_background_scan(scan_root=scan_root)
+        self.start_background_scan(self._current_rescan_root(), refresh=True)
 
     def _current_rescan_root(self):
         if self.view_mode == "browser" and self.logic.current_path and os.path.isdir(self.logic.current_path):
             return self.logic.current_path
         return self.logic.library_root
 
-    def start_background_scan(self, scan_root=None):
-        """ Inițiază procesul de scanare pe thread separat """
-        if self.scanner_thread and self.scanner_thread.isRunning():
+    def start_background_scan(self, scan_root=None, refresh=False):
+        root = scan_root or self.logic.library_root
+        if not root:
+            return
+        if self.scanner_thread is not None:
+            self._pending_scan = (root, refresh)
             self.scanner_thread.stop()
-            self.scanner_thread.wait()
-
-        self._active_scan_root = scan_root if scan_root and os.path.isdir(scan_root) else self.logic.library_root
-        self.scanner_thread = LibraryScannerThread(self.logic, self.audio_engine, scan_root=self._active_scan_root)
+            return
+        self._active_scan_root = root
+        worker = LibraryScannerThread(self.logic, self.audio_engine, root, refresh)
+        self.scanner_thread = worker
         self.ui.progress_bar.show()
         self.ui.progress_bar.setValue(0)
-        self.scanner_thread.progress_update.connect(lambda msg: self.lbl_path.setText(msg))
-        self.scanner_thread.progress_percent.connect(self.ui.progress_bar.setValue)
-        self.scanner_thread.scan_finished.connect(self.on_scan_finished)
-        self.scanner_thread.start()
+        worker.progress_update.connect(self.lbl_path.setText)
+        worker.progress_percent.connect(self.ui.progress_bar.setValue)
+        worker.finished.connect(self._scanner_finished)
+        worker.start()
+
+    def _scanner_finished(self):
+        worker = self.scanner_thread
+        if worker is None or self.sender() is not worker:
+            return
+        self.scanner_thread = None
+        worker.deleteLater()
+        self.logic.clear_cache()
+        self.logic.all_songs_cache = []
+        if self._pending_scan:
+            root, refresh = self._pending_scan
+            self._pending_scan = None
+            self.start_background_scan(root, refresh)
+            return
+        if not worker.completed:
+            self.ui.progress_bar.hide()
+            self._active_scan_root = None
+            self.lbl_path.setText(worker.error or "Scan cancelled")
+            return
+        if worker.scan_root == self.logic.library_root:
+            self.logic.all_songs_cache = worker.files
+        self.list_virtualizer.cache.clear()
+        self.on_scan_finished()
+
+    def shutdown_scanner(self):
+        self.view_manager._cancel_folder_stats_hydration()
+        self._pending_scan = None
+        worker = self.scanner_thread
+        if worker:
+            self.scanner_thread = None
+            worker.stop()
+            worker.wait()
+            worker.deleteLater()
 
     def on_scan_finished(self):
         """ Când scanarea e gata, actualizăm UI-ul """
@@ -583,7 +606,7 @@ class PlaylistTab(QWidget):
         self._active_scan_root = None
         # Dacă suntem pe o pagină care depinde de date, o reîncărcăm
         if self.view_mode == "browser" and self.logic.current_path:
-            self.view_manager.load_directory_view(self.logic.current_path, animate=False)
+            self.view_manager.locate_track(self.logic.current_path, "")
         elif self.view_mode in ["all_songs", "albums_root", "artists_root", "most_replayed"]:
             # Re-apelăm funcția curentă pentru a popula lista cu noile date
             if self.view_mode == "all_songs": self.open_all_songs_view()

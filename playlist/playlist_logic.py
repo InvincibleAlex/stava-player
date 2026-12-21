@@ -42,69 +42,35 @@ class PlaylistLogic:
 
     def migrate_cue_virtual_entries(self):
         """Normalizează intrările CUE vechi din DB către path-ul virtual canonic curent."""
-        rows = self.db.fetch_all(
-            """
-            SELECT path, title, artist, album, duration, play_count, art_path, art_small_path, lyrics, waveform
-            FROM songs
-            WHERE path LIKE ?
-            """,
-            (f"%{PlaylistScanner.CUE_MARKER}%",)
-        )
-
+        rows = self.db.fetch_all("SELECT path FROM songs WHERE path LIKE ?",
+                                 (f"%{PlaylistScanner.CUE_MARKER}%",))
+        with self.db.conn as conn:
+            for row in rows:
+                old_path = row["path"]
+                new_path = PlaylistScanner.canonicalize_track_path(old_path)
+                if not new_path or new_path == old_path:
+                    continue
+                conn.execute("""
+                    INSERT INTO songs (path, title, artist, album, duration, play_count,
+                        skip_count, listened_seconds, last_played, art_path, art_small_path, lyrics, waveform)
+                    SELECT ?, title, artist, album, duration, play_count, skip_count, listened_seconds,
+                        last_played, art_path, art_small_path, lyrics, waveform FROM songs WHERE path = ?
+                    ON CONFLICT(path) DO UPDATE SET
+                        title=COALESCE(NULLIF(songs.title,''),excluded.title),
+                        artist=COALESCE(NULLIF(songs.artist,''),excluded.artist),
+                        album=COALESCE(NULLIF(songs.album,''),excluded.album),
+                        duration=COALESCE(NULLIF(songs.duration,0),excluded.duration),
+                        play_count=COALESCE(songs.play_count,0)+COALESCE(excluded.play_count,0),
+                        skip_count=COALESCE(songs.skip_count,0)+COALESCE(excluded.skip_count,0),
+                        listened_seconds=COALESCE(songs.listened_seconds,0)+COALESCE(excluded.listened_seconds,0),
+                        last_played=MAX(COALESCE(songs.last_played,0),COALESCE(excluded.last_played,0)),
+                        art_path=COALESCE(NULLIF(songs.art_path,''),excluded.art_path),
+                        art_small_path=COALESCE(NULLIF(songs.art_small_path,''),excluded.art_small_path),
+                        lyrics=COALESCE(NULLIF(songs.lyrics,''),excluded.lyrics),
+                        waveform=COALESCE(songs.waveform,excluded.waveform)
+                """, (new_path, old_path))
+                conn.execute("DELETE FROM songs WHERE path = ?", (old_path,))
         if rows:
-            # One commit for the whole batch instead of two per row - this used
-            # to run at every startup with no transaction, so a library with
-            # many CUE tracks meant hundreds of individual disk commits before
-            # the window even showed up.
-            self.db.begin_transaction()
-            try:
-                for row in rows:
-                    old_path = row['path']
-                    new_path = PlaylistScanner.canonicalize_track_path(old_path)
-                    if not new_path or new_path == old_path:
-                        continue
-
-                    existing = self.db.fetch_one(
-                        """
-                        SELECT title, artist, album, duration, play_count, art_path, art_small_path, lyrics, waveform
-                        FROM songs WHERE path = ?
-                        """,
-                        (new_path,)
-                    )
-
-                    merged_title = (existing['title'] if existing and existing['title'] else row['title']) or ""
-                    merged_artist = (existing['artist'] if existing and existing['artist'] else row['artist']) or ""
-                    merged_album = (existing['album'] if existing and existing['album'] else row['album']) or ""
-                    merged_duration = (existing['duration'] if existing and existing['duration'] else row['duration']) or 0.0
-                    merged_play_count = (existing['play_count'] if existing and existing['play_count'] else 0) + (row['play_count'] or 0)
-                    merged_art = (existing['art_path'] if existing and existing['art_path'] else row['art_path']) or ""
-                    merged_small_art = (existing['art_small_path'] if existing and existing['art_small_path'] else row['art_small_path']) or ""
-                    merged_lyrics = (existing['lyrics'] if existing and existing['lyrics'] else row['lyrics']) or ""
-                    merged_waveform = existing['waveform'] if existing and existing['waveform'] else row['waveform']
-
-                    self.db.execute(
-                        """
-                        INSERT OR REPLACE INTO songs
-                        (path, title, artist, album, duration, play_count, art_path, art_small_path, lyrics, waveform)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            new_path,
-                            merged_title,
-                            merged_artist,
-                            merged_album,
-                            merged_duration,
-                            merged_play_count,
-                            merged_art,
-                            merged_small_art,
-                            merged_lyrics,
-                            merged_waveform,
-                        )
-                    )
-                    self.db.execute("DELETE FROM songs WHERE path = ?", (old_path,))
-            finally:
-                self.db.commit_transaction()
-
             self.clear_cache()
 
     def sync_cue_artwork_entries(self):
@@ -116,8 +82,8 @@ class PlaylistLogic:
 
         updated = False
         if rows:
-            self.db.begin_transaction()
-            try:
+            with self.db.conn:
+                self.db.conn.execute("BEGIN")
                 for row in rows:
                     cue_path = row['path']
                     source_path = PlaylistScanner.resolve_audio_path(cue_path)
@@ -140,8 +106,6 @@ class PlaylistLogic:
                         if new_large:
                             self.art_paths_cache[cue_path] = new_large
                         updated = True
-            finally:
-                self.db.commit_transaction()
 
         if updated:
             self.clear_cache()
@@ -181,65 +145,15 @@ class PlaylistLogic:
 
         # INSERT / UPDATE în DB
         self.db.execute("""
-            INSERT OR REPLACE INTO songs (path, title, artist, album, duration, art_path, art_small_path, waveform)
+            INSERT INTO songs (path, title, artist, album, duration, art_path, art_small_path, waveform)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(path) DO UPDATE SET
+                title=excluded.title, artist=excluded.artist, album=excluded.album,
+                duration=excluded.duration, art_path=excluded.art_path,
+                art_small_path=excluded.art_small_path, waveform=COALESCE(excluded.waveform, songs.waveform)
         """, (filepath, title, artist, album, duration, cached_art_path or "", cached_small_path or "", waveform_blob))
         
         return meta
-
-    # --- METODE GRANULARE PENTRU SCANARE ETAPIZATĂ ---
-    def scan_metadata(self, filepath):
-        """ Etapa 1: Doar metadate (Rapid) """
-        meta = PlaylistScanner.get_track_metadata(filepath)
-        title, artist, album, duration, ext = meta
-        
-        # Folosim INSERT OR IGNORE pentru a crea rândul, apoi UPDATE pentru a fi siguri
-        # Sau mai simplu: INSERT OR REPLACE dar păstrând NULL la restul dacă e nou
-        # Pentru scanare curată (după hard reset), INSERT e suficient.
-        self.db.execute("""
-            INSERT INTO songs (path, title, artist, album, duration)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(path) DO UPDATE SET
-                title=excluded.title,
-                artist=excluded.artist,
-                album=excluded.album,
-                duration=excluded.duration
-        """, (filepath, title, artist, album, duration))
-
-    def scan_artwork(self, filepath):
-        """ Etapa 2: Artwork & Mini Artwork """
-        if PlaylistScanner.is_cue_virtual_path(filepath):
-            source_path = PlaylistScanner.resolve_audio_path(filepath)
-
-            source_large = self.art_paths_cache.get(source_path)
-            source_small = None
-
-            if not source_large or not os.path.exists(source_large):
-                source_large, source_small = PlaylistScanner.cache_artwork(source_path, self.cache_dir, self.cache_small_dir)
-            else:
-                source_small = self.get_cached_small_art_path(source_path)
-
-            if source_large:
-                self.art_paths_cache[source_path] = source_large
-                self.art_paths_cache[filepath] = source_large
-
-            self.db.execute(
-                "UPDATE songs SET art_path=?, art_small_path=? WHERE path=?",
-                (source_large or "", source_small or "", filepath)
-            )
-            return
-
-        cached_art_path, cached_small_path = PlaylistScanner.cache_artwork(filepath, self.cache_dir, self.cache_small_dir)
-        if cached_art_path:
-            self.art_paths_cache[filepath] = cached_art_path
-        self.db.execute("UPDATE songs SET art_path=?, art_small_path=? WHERE path=?", (cached_art_path or "", cached_small_path or "", filepath))
-
-    def scan_waveform(self, filepath, audio_engine):
-        """ Etapa 3: Waveform (Lent) """
-        if PlaylistScanner.is_cue_virtual_path(filepath):
-            return
-        waveform_blob = audio_engine.get_waveform_bytes(filepath)
-        self.db.execute("UPDATE songs SET waveform=? WHERE path=?", (waveform_blob, filepath))
 
     def get_metadata(self, filepath):
         """ Returnează metadatele din DB (Rapid) sau scanează (Lent + Save) """
@@ -327,7 +241,15 @@ class PlaylistLogic:
         
         return None
 
-    def get_folder_stats(self, folder_path):
+    def _folder_totals(self, folder_path):
+        prefix = os.path.join(folder_path, "")
+        escaped = prefix.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+        return self.db.fetch_one(
+            "SELECT COUNT(*), SUM(duration) FROM songs WHERE path LIKE ? ESCAPE '!'",
+            (escaped + "%",),
+        )
+
+    def get_folder_stats(self, folder_path, physical_count=None):
         """ 
         OPTIMIZAT: Încearcă să calculeze durata din DB (Songs table) 
         înainte de a face fallback la scanare fizică.
@@ -341,8 +263,7 @@ class PlaylistLogic:
         # Căutăm toate piesele care încep cu calea folderului
         # Atenție: Asta include și subfoldere, ceea ce e corect pentru stats recursive
         # Separatorul de path e obligatoriu aici, altfel "Rock%" prinde si "Rock2\..."
-        like_path = f"{folder_path}{os.sep}%"
-        agg = self.db.fetch_one("SELECT COUNT(*), SUM(duration) FROM songs WHERE path LIKE ?", (like_path,))
+        agg = self._folder_totals(folder_path)
 
         db_count = agg[0] if agg else 0
         db_duration = agg[1] if agg and agg[1] else 0
@@ -350,9 +271,10 @@ class PlaylistLogic:
         # 3. Physical Scan DOAR dacă DB nu are date (evităm os.walk costisitor)
         if db_count > 0:
             final_count = db_count
+        elif physical_count is not None:
+            final_count = physical_count
         else:
-            phy_count, _ = PlaylistScanner.get_folder_stats(folder_path)
-            final_count = phy_count
+            final_count, _ = PlaylistScanner.get_folder_stats(folder_path)
         final_duration = db_duration
 
         # Salvăm în cache-ul de foldere
@@ -372,8 +294,7 @@ class PlaylistLogic:
         if row and row['song_count'] is not None:
             return row['song_count'] or 0, row['total_duration'] or 0
 
-        like_path = f"{folder_path}{os.sep}%"
-        agg = self.db.fetch_one("SELECT COUNT(*), SUM(duration) FROM songs WHERE path LIKE ?", (like_path,))
+        agg = self._folder_totals(folder_path)
         db_count = agg[0] if agg else 0
         db_duration = agg[1] if agg and agg[1] else 0
         if db_count > 0:
@@ -404,6 +325,9 @@ class PlaylistLogic:
         if row and row['art_path'] and os.path.exists(row['art_path']):
             self.art_paths_cache[filepath] = row['art_path']
             return row['art_path']
+
+        if row and row["art_path"] == "":
+            return None
 
         # 3. Verificăm discul (Legacy / Fallback)
         potential_path = PlaylistScanner.get_cache_path(filepath, self.cache_dir)

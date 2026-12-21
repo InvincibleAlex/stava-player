@@ -272,10 +272,10 @@ class AudioEngine(QObject):
         
         return peaks, duration
 
-    def get_waveform_bytes(self, filepath):
+    def get_waveform_bytes(self, filepath, cancelled=None):
         """ Generează waveform-ul și îl returnează ca bytes (BLOB) pentru DB """
-        peaks, _ = self.get_waveform_data(filepath)
-        if not peaks: return None
+        peaks, _ = self.get_waveform_data(filepath, cancelled=cancelled)
+        if not peaks or (cancelled and cancelled()): return None
         
         # Împachetăm lista de float-uri în bytes
         # 'f' = float (4 bytes)

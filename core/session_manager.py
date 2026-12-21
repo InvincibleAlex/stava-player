@@ -244,6 +244,7 @@ class SessionManager:
             # Migrare unică din formatul vechi (QSettings) către tabelul DB
             queue = self._parse_list(self.settings.value("queue"))
             shuffled = self._parse_list(self.settings.value("shuffled_queue"))
+            self._save_queues(queue, shuffled)
             self.settings.remove("queue")
             self.settings.remove("shuffled_queue")
 
@@ -253,8 +254,7 @@ class SessionManager:
         db = self._get_playlist_db()
         if not db:
             return
-        db.save_queue("queue", queue)
-        db.save_queue("shuffled_queue", shuffled_queue)
+        db.save_queues({"queue": queue, "shuffled_queue": shuffled_queue})
 
     def _parse_list(self, val):
         if isinstance(val, list): return val

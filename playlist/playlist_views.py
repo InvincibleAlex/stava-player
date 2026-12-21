@@ -44,6 +44,23 @@ class _DirectoryJob(QRunnable):
         self.signals.ready.emit(self.generation, self.path, self.target, folders, files)
 
 
+class _StatsSignals(QObject):
+    ready = pyqtSignal(int, int, str, int)
+
+
+class _FolderStatsJob(QRunnable):
+    def __init__(self, generation, row, path):
+        super().__init__()
+        self.generation = generation
+        self.row = row
+        self.path = path
+        self.signals = _StatsSignals()
+
+    def run(self):
+        count, _ = PlaylistScanner.get_folder_stats(self.path)
+        self.signals.ready.emit(self.generation, self.row, self.path, count)
+
+
 class _FolderScanSignals(QObject):
     finished = pyqtSignal(list)
 
@@ -80,6 +97,8 @@ class PlaylistViewManager:
         self.anim_out = None
         self.anim_in = None
         self._stats_generation = 0
+        self._stats_pool = QThreadPool(tab)
+        self._stats_pool.setMaxThreadCount(1)
         self._populate_generation = 0
         self._header_art_request = 0
         self._header_background_delay = 0
@@ -193,6 +212,7 @@ class PlaylistViewManager:
 
     def _cancel_folder_stats_hydration(self):
         self._stats_generation += 1
+        self._stats_pool.clear()
 
     def _next_population_generation(self):
         self._populate_generation += 1
@@ -346,29 +366,25 @@ class PlaylistViewManager:
             self._emit_background_update(pixmap, delay_ms)
 
     def _hydrate_folder_stats_later(self):
-        self._stats_generation += 1
-        generation = self._stats_generation
-        rows = []
+        self._cancel_folder_stats_hydration()
         for row in range(self.file_list.count()):
             item = self.file_list.item(row)
-            if item and item.data(ROLE_ITEM_TYPE) == "dir" and item.data(ROLE_SUBTITLE) == "... | ...":
-                rows.append(row)
+            if item.data(ROLE_ITEM_TYPE) != "dir" or item.data(ROLE_SUBTITLE) != "... | ...":
+                continue
+            path = item.data(Qt.ItemDataRole.UserRole)
+            job = _FolderStatsJob(self._stats_generation, row, path)
+            job.signals.ready.connect(self._display_folder_stats, Qt.ConnectionType.QueuedConnection)
+            self._stats_pool.start(job)
 
-        def process_next():
-            if generation != self._stats_generation or not rows:
-                return
-            row = rows.pop(0)
-            if row < self.file_list.count():
-                item = self.file_list.item(row)
-                if item and item.data(ROLE_ITEM_TYPE) == "dir":
-                    path = item.data(Qt.ItemDataRole.UserRole)
-                    count, total_sec = self.logic.get_folder_stats(path)
-                    item.setData(ROLE_SUBTITLE, f"{count} | {self.logic.format_seconds(total_sec)}")
-            if rows and generation == self._stats_generation:
-                QTimer.singleShot(8, process_next)
-
-        if rows:
-            QTimer.singleShot(0, process_next)
+    def _display_folder_stats(self, generation, row, path, count):
+        if generation != self._stats_generation:
+            return
+        item = self.file_list.item(row)
+        if not item or item.data(Qt.ItemDataRole.UserRole) != path:
+            return
+        count, seconds = self.logic.get_folder_stats(path, physical_count=count)
+        model = self.file_list.model()
+        model.setData(model.index(row, 0), f"{count} | {self.logic.format_seconds(seconds)}", ROLE_SUBTITLE)
 
     def _find_dir_art(self, path):
         """Search folder hierarchy candidates and prefer the sharpest usable artwork."""
@@ -505,7 +521,7 @@ class PlaylistViewManager:
             return
         if self.logic.current_path != path:
             return
-        self.load_directory_view(path, target_file=target, content=(folders, files))
+        self.load_directory_view(path, target_file=target, animate=bool(target), content=(folders, files))
 
     def load_directory_view(self, path, header_pixmap=None, target_file=None, animate=True,
                             duration=250, background_delay_ms=0, content=None):

@@ -337,6 +337,7 @@ class EventsCoordinator:
             # Curățare cache app
             try:
                 if hasattr(self.main, 'ui_playlist') and hasattr(self.main.ui_playlist, 'logic'):
+                    self.main.ui_playlist.shutdown_scanner()
                     self.main.ui_playlist.logic.db.close()
             except: pass
             
