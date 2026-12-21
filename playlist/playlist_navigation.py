@@ -4,6 +4,7 @@ from PyQt6.QtCore import Qt, QRect, QEvent, QTimer
 from PyQt6.QtGui import QPixmap, QIcon, QPainter
 from PyQt6.QtWidgets import QAbstractItemView, QApplication
 
+from .playlist_scanner import PlaylistScanner
 from .playlist_widgets import ROLE_ITEM_TYPE, ROLE_ART_PATH
 
 
@@ -203,33 +204,29 @@ class PlaylistTabNavigator:
     def locate_file(self, filepath):
         if not filepath or not self.tab.logic.library_root:
             return
-        if not filepath.startswith(self.tab.logic.library_root):
+        root = os.path.normcase(os.path.abspath(self.tab.logic.library_root))
+        parent_dir = os.path.dirname(PlaylistScanner.resolve_audio_path(filepath))
+        try:
+            if os.path.commonpath([root, os.path.normcase(os.path.abspath(parent_dir))]) != root:
+                return
+        except ValueError:
+            return  # Altă unitate pe Windows.
+        if not self.tab.logic.navigate_to(parent_dir):
             return
-
-        parent_dir = os.path.dirname(filepath)
-        if not os.path.exists(parent_dir):
-            return
-
+        self.tab.animations.stop_page_fade_transition()
+        self.tab._header_pixmap_stack = []
         self.tab.view_mode = "browser"
         self.tab._disable_drag_drop()
         self.tab.stack.setCurrentIndex(1)
         self.tab.btn_back.show()
-        self.tab.logic.navigate_to(parent_dir)
-        self.tab.view_manager.load_directory_view(parent_dir, target_file=filepath)
-
-        for index in range(self.tab.file_list.count()):
-            item = self.tab.file_list.item(index)
-            if item.data(Qt.ItemDataRole.UserRole) == filepath:
-                self.tab.file_list.scrollToItem(item, QAbstractItemView.ScrollHint.PositionAtCenter)
-                item.setSelected(True)
-                break
+        self.tab.view_manager.locate_track(parent_dir, filepath)
 
     def _capture_header_back_state(self):
         header_pix = None
         header_rect = None
 
         if self.tab.ui.header.isVisible() and not self.tab.ui.header.is_compact and self.tab.ui.header.pixmap:
-            header_pix = self.tab.ui.header.pixmap.copy()
+            header_pix = QPixmap(self.tab.ui.header.pixmap)
             if self.tab.anim_manager:
                 header_rect = self.tab.anim_manager.get_global_rect(self.tab.ui.header)
 
@@ -243,7 +240,7 @@ class PlaylistTabNavigator:
         if hasattr(current_header, 'source_image') and not current_header.source_image.isNull():
             return QPixmap.fromImage(current_header.source_image)
         if current_header.pixmap and not current_header.pixmap.isNull():
-            return current_header.pixmap.copy()
+            return QPixmap(current_header.pixmap)
         return None
 
     def _find_visible_item_by_path(self, path):
@@ -256,7 +253,6 @@ class PlaylistTabNavigator:
                 rect = self.tab.file_list.visualItemRect(item)
                 if not rect.isValid() or not self.tab.file_list.viewport().rect().intersects(rect):
                     self.tab.file_list.scrollToItem(item, QAbstractItemView.ScrollHint.PositionAtCenter)
-                    QApplication.processEvents()
                 return item
         return None
 
@@ -335,7 +331,10 @@ class PlaylistTabNavigator:
         return self._cap_animation_pixmap(pixmap)
 
     def _resolve_animation_art_path(self, item, path, item_type, album_art_lookup=None):
-        candidates = [item.data(ROLE_ART_PATH)]
+        cached = item.data(ROLE_ART_PATH)
+        if cached and os.path.isfile(cached):
+            return cached
+        candidates = []
 
         if path:
             if album_art_lookup:
@@ -413,7 +412,6 @@ class PlaylistTabNavigator:
         viewport = self.tab.file_list.viewport()
         QApplication.sendEvent(viewport, QEvent(QEvent.Type.Leave))
         viewport.update()
-        QApplication.processEvents()
 
     def _run_after_hover_cleared(self, callback, delay_ms=18):
         self._clear_hover_highlight_for_capture()

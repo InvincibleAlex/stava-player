@@ -4,7 +4,7 @@ from PyQt6.QtWidgets import (QListView, QAbstractItemView, QScrollBar,
                              QStyledItemDelegate, QStyle)
 from PyQt6.QtCore import (Qt, QRectF, QPropertyAnimation, QEasingCurve, QPoint, QSize,
                           QObject, pyqtSignal, QRunnable, QThreadPool, QEvent, QRect,
-                          QAbstractListModel, QModelIndex, QMimeData, pyqtProperty, QTimer)
+                          QAbstractListModel, QModelIndex, QMimeData, pyqtProperty, QTimer, QElapsedTimer)
 from PyQt6.QtGui import (QPixmap, QPainter, QColor, QWheelEvent, QFont, QPen,
                          QImage, QIcon, QPainterPath)
 from core.utils import IconHelper
@@ -21,6 +21,13 @@ ROLE_ART_SOURCE_PATH = Qt.ItemDataRole.UserRole + 14  # source audio/folder path
 
 class PlaylistModelItem:
     """Small row object with QListWidgetItem-style data/flags compatibility."""
+    _known_roles = frozenset((
+        Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.UserRole,
+        Qt.ItemDataRole.DecorationRole, Qt.ItemDataRole.SizeHintRole,
+        ROLE_ITEM_TYPE, ROLE_SUBTITLE, ROLE_INFO, ROLE_ART_PATH,
+        ROLE_IS_CURRENT, ROLE_ART_SOURCE_PATH,
+    ))
+
     def __init__(self):
         self._data = {}
         self._flags = (
@@ -34,19 +41,7 @@ class PlaylistModelItem:
         return self._data.get(role)
 
     def setData(self, first, second=Qt.ItemDataRole.UserRole + 1):
-        known_roles = {
-            int(Qt.ItemDataRole.DisplayRole),
-            int(Qt.ItemDataRole.UserRole),
-            int(Qt.ItemDataRole.DecorationRole),
-            int(Qt.ItemDataRole.SizeHintRole),
-            int(ROLE_ITEM_TYPE),
-            int(ROLE_SUBTITLE),
-            int(ROLE_INFO),
-            int(ROLE_ART_PATH),
-            int(ROLE_IS_CURRENT),
-            int(ROLE_ART_SOURCE_PATH),
-        }
-        if isinstance(first, (int, Qt.ItemDataRole)) and int(first) in known_roles:
+        if isinstance(first, (int, Qt.ItemDataRole)) and int(first) in self._known_roles:
             role = first
             value = second
         else:
@@ -62,6 +57,9 @@ class PlaylistModelItem:
 
     def setFlags(self, flags):
         self._flags = flags
+
+    def setSizeHint(self, size):
+        self.setData(Qt.ItemDataRole.SizeHintRole, size)
 
     def setSelected(self, selected):
         self._selected = bool(selected)
@@ -100,9 +98,14 @@ class PlaylistListModel(QAbstractListModel):
         return base
 
     def appendItem(self, item):
+        self.appendItems([item])
+
+    def appendItems(self, items):
+        if not items:
+            return
         row = len(self._items)
-        self.beginInsertRows(QModelIndex(), row, row)
-        self._items.append(item)
+        self.beginInsertRows(QModelIndex(), row, row + len(items) - 1)
+        self._items.extend(items)
         self.endInsertRows()
 
     def clear(self):
@@ -195,6 +198,8 @@ class SmoothListWidget(QListView):
         self._scroll_target = 0.0
         self._overscroll_target = 0.0
         self._smooth_scroll_timer = QTimer(self)
+        self._scroll_clock = QElapsedTimer()
+        self._smooth_scroll_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._smooth_scroll_timer.setInterval(16)
         self._smooth_scroll_timer.timeout.connect(self._tick_smooth_scroll)
         self._overscroll_return_timer = QTimer(self)
@@ -212,6 +217,8 @@ class SmoothListWidget(QListView):
         return self._overscroll_offset
 
     def set_overscroll_offset(self, value):
+        if value == self._overscroll_offset:
+            return
         self._overscroll_offset = float(value)
         self.viewport().update()
 
@@ -267,6 +274,7 @@ class SmoothListWidget(QListView):
         self._model.appendItem(model_item)
 
     def clear(self):
+        self.stop_scroll_animation(snap_to_end=False)
         self._model.clear()
 
     def count(self):
@@ -363,20 +371,26 @@ class SmoothListWidget(QListView):
 
     def _ensure_smooth_scroll_timer(self):
         if not self._smooth_scroll_timer.isActive():
-            self._smooth_scroll_timer.start()
+            screen = self.screen()
+            refresh = screen.refreshRate() if screen else 60
+            interval = max(6, min(16, round(1000 / max(60, refresh))))
+            self._scroll_clock.start()
+            self._smooth_scroll_timer.start(interval)
 
     def _release_overscroll(self):
         self._overscroll_target = 0.0
         self._ensure_smooth_scroll_timer()
 
     def _tick_smooth_scroll(self):
+        # Păstrăm curba inițială la 16 ms, inclusiv pe ecrane rapide.
+        frames = max(1, self._scroll_clock.restart()) / 16.0
         scroll_bar = self.verticalScrollBar()
         self._scroll_target = max(0.0, min(float(self._scroll_target), float(scroll_bar.maximum())))
         current = float(scroll_bar.value())
         diff = self._scroll_target - current
 
         if abs(diff) > 0.5:
-            next_value = current + diff * 0.26
+            next_value = current + diff * (1.0 - 0.74 ** frames)
             next_int = int(round(next_value))
             if next_int == int(current):
                 next_int = int(current + (1 if diff > 0 else -1))
@@ -387,13 +401,13 @@ class SmoothListWidget(QListView):
         offset_diff = self._overscroll_target - self._overscroll_offset
         if abs(offset_diff) > 0.12:
             ease = 0.13 if abs(self._overscroll_target) < 0.2 else 0.18
-            self.set_overscroll_offset(self._overscroll_offset + offset_diff * ease)
+            self.set_overscroll_offset(self._overscroll_offset + offset_diff * (1.0 - (1.0 - ease) ** frames))
         elif self._overscroll_offset:
             self.set_overscroll_offset(0.0 if abs(self._overscroll_target) < 0.12 else self._overscroll_target)
 
         scroll_done = abs(float(scroll_bar.value()) - self._scroll_target) <= 0.5
         overscroll_done = abs(self._overscroll_offset - self._overscroll_target) <= 0.12
-        if scroll_done and overscroll_done and not self._overscroll_return_timer.isActive():
+        if scroll_done and overscroll_done:
             self._smooth_scroll_timer.stop()
 
 
@@ -694,7 +708,8 @@ class ListVirtualizer(QObject):
         self.delegate = delegate
         self.art_path_resolver = art_path_resolver
         self.cache = ArtworkCache(300)
-        self.loading = set()
+        self.loading = {}
+        self._visible_range = None
         self.generation = 0
         self.pool = QThreadPool()
         self.pool.setMaxThreadCount(4)
@@ -725,18 +740,19 @@ class ListVirtualizer(QObject):
 
     def bump_generation(self):
         self.generation += 1
+        self.pool.clear()
         self.loading.clear()
+        self._visible_range = None
 
     def _on_scroll(self):
         if self._enabled:
-            self.load_visible()
+            self.load_visible(only_if_changed=True)
 
     # ── core: figure out visible rows and request their artwork ──
-    def load_visible(self):
+    def load_visible(self, only_if_changed=False):
         if not self._alive() or not self._enabled or self.lw.count() == 0:
             return
         vp = self.lw.viewport().rect()
-        model = self.lw.model()
 
         # Gasim primul rand vizibil direct (indexAt), fara sa pornim de la 0.
         # Foloseam visualItemRect(item), care cauta indexul randului printr-o
@@ -744,26 +760,29 @@ class ListVirtualizer(QObject):
         # rand de la 0 pana la scroll-ul curent, la fiecare scroll tick. Pe o
         # biblioteca mare, scrollata jos, asta era patratic si ingheta UI-ul.
         start_index = self.lw.indexAt(vp.topLeft())
-        start_row = start_index.row() if start_index.isValid() else 0
-
-        rows = []
-        for r in range(start_row, self.lw.count()):
-            ir = self.lw.visualRect(model.index(r, 0))
-            if ir.bottom() < vp.top():
-                continue
-            if ir.top() > vp.bottom():
-                break
-            rows.append(r)
-        if not rows:
+        if not vp.isValid() or not start_index.isValid():
             return
+        start_row = start_index.row()
 
-        # Buffer: ±15 rows around visible
-        lo = max(0, rows[0] - 15)
-        hi = min(self.lw.count() - 1, rows[-1] + 15)
-        # Priority: visible first, then buffer
-        candidates = list(rows) + [r for r in range(lo, hi + 1) if r not in rows]
-        for r in candidates:
-            self._request(r)
+        end_index = self.lw.indexAt(vp.bottomLeft())
+        last_row = end_index.row()
+        if not end_index.isValid():
+            last_row = start_row
+            while last_row + 1 < self.lw.count():
+                rect = self.lw.visualRect(self.lw.model().index(last_row + 1, 0))
+                if not rect.isValid() or rect.top() > vp.bottom():
+                    break
+                last_row += 1
+        visible = (start_row, last_row, self.lw.count())
+        if only_if_changed and self._visible_range == visible:
+            return
+        self._visible_range = visible
+        for row in range(start_row, last_row + 1):
+            self._request(row)
+        for row in range(max(0, start_row - 15), start_row):
+            self._request(row)
+        for row in range(last_row + 1, min(self.lw.count(), last_row + 16)):
+            self._request(row)
 
     def _request(self, row):
         if row < 0 or row >= self.lw.count():
@@ -793,11 +812,13 @@ class ListVirtualizer(QObject):
         cached = self.cache.get(art_path)
         if cached is not None:
             item.setData(Qt.ItemDataRole.DecorationRole, cached)
+            self.lw.update(self.lw.model().index(row, 0))
             return
         # Already loading?
-        if row in self.loading:
+        if art_path in self.loading:
+            self.loading[art_path].add(row)
             return
-        self.loading.add(row)
+        self.loading[art_path] = {row}
         phys = int(128 * max(1.0, self.delegate.zoom))
         gen = self.generation
         job = _ArtLoadJob(row, art_path, gen, phys)
@@ -805,20 +826,17 @@ class ListVirtualizer(QObject):
         self.pool.start(job)
 
     def _on_loaded(self, row, art_path, image, gen):
-        self.loading.discard(row)
-        if gen != self.generation:
+        if gen != self.generation or not self._alive():
             return
-        if not self._alive():
-            return
-        if row < 0 or row >= self.lw.count():
-            return
-        item = self.lw.item(row)
-        if not item or item.data(ROLE_ART_PATH) != art_path:
-            return
+        rows = self.loading.pop(art_path, ())
         if image.isNull():
             return
         pix = QPixmap.fromImage(image)
         if pix.isNull():
             return
         self.cache.put(art_path, pix)
-        item.setData(Qt.ItemDataRole.DecorationRole, pix)
+        for row in rows:
+            item = self.lw.item(row)
+            if item and item.data(ROLE_ART_PATH) == art_path:
+                item.setData(Qt.ItemDataRole.DecorationRole, pix)
+                self.lw.update(self.lw.model().index(row, 0))

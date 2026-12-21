@@ -1,9 +1,9 @@
 import os
 from .playlist_scanner import PlaylistScanner
 from .playlist_helpers import PlaylistHelpers
-from .playlist_widgets import (ROLE_ITEM_TYPE, ROLE_SUBTITLE, ROLE_INFO, ROLE_ART_PATH,
+from .playlist_widgets import (PlaylistModelItem, ROLE_ITEM_TYPE, ROLE_SUBTITLE, ROLE_INFO, ROLE_ART_PATH,
                                ROLE_IS_CURRENT, ROLE_ART_SOURCE_PATH)
-from PyQt6.QtWidgets import QMenu, QGraphicsOpacityEffect, QListWidgetItem, QApplication
+from PyQt6.QtWidgets import QMenu, QGraphicsOpacityEffect
 from PyQt6.QtCore import Qt, QPropertyAnimation, QEasingCurve, QSize, QTimer, QObject, QRunnable, QThreadPool, pyqtSignal
 from PyQt6.QtGui import QPixmap, QImageReader, QImage
 
@@ -21,8 +21,28 @@ class _HeaderArtLoadJob(QRunnable):
         self.signals = _HeaderArtSignals()
 
     def run(self):
-        image = QImage(self.art_path) if self.art_path and os.path.exists(self.art_path) else QImage()
+        reader = QImageReader(self.art_path)
+        reader.setAutoTransform(True)
+        image = reader.read()
         self.signals.loaded.emit(self.request_id, self.art_path or "", image, self.update_background)
+
+class _DirectorySignals(QObject):
+    ready = pyqtSignal(int, str, str, list, list)
+
+
+class _DirectoryJob(QRunnable):
+    """Citirea folderului include verificarea duratelor tuturor fișierelor."""
+    def __init__(self, generation, path, target):
+        super().__init__()
+        self.generation = generation
+        self.path = path
+        self.target = target
+        self.signals = _DirectorySignals()
+
+    def run(self):
+        folders, files = PlaylistScanner.get_folder_content(self.path)
+        self.signals.ready.emit(self.generation, self.path, self.target, folders, files)
+
 
 class _FolderScanSignals(QObject):
     finished = pyqtSignal(list)
@@ -62,7 +82,7 @@ class PlaylistViewManager:
         self._stats_generation = 0
         self._populate_generation = 0
         self._header_art_request = 0
-        self._header_background_delays = {}
+        self._header_background_delay = 0
         self._defer_background_updates = False
         self._deferred_background_update = object()
         self._no_deferred_background_update = self._deferred_background_update
@@ -71,6 +91,8 @@ class PlaylistViewManager:
 
         # Pool separat pentru scanarea recursiva de foldere (Play/Queue folder),
         # ca sa nu concureze cu incarcarea artwork-ului din header.
+        self._directory_pool = QThreadPool()
+        self._directory_pool.setMaxThreadCount(1)
         self._folder_scan_pool = QThreadPool()
         self._folder_scan_pool.setMaxThreadCount(1)
 
@@ -100,23 +122,36 @@ class PlaylistViewManager:
         # Împărțim timpul egal: 50% Fade Out, 50% Fade In
         half_time = int(total_duration / 2)
 
+        self.anim_in = None
         self.anim_out = QPropertyAnimation(effect, b"opacity")
         self.anim_out.setDuration(half_time)
         self.anim_out.setStartValue(1.0)
         self.anim_out.setEndValue(0.0)
         self.anim_out.setEasingCurve(QEasingCurve.Type.OutQuad)
         
+        generation = self._populate_generation
+
         def on_fade_out_finished():
+            if generation != self._populate_generation:
+                self._finish_list_fade()
+                return
             update_func() # Actualizăm conținutul cât timp e invizibil
             self.anim_in = QPropertyAnimation(effect, b"opacity")
             self.anim_in.setDuration(half_time)
             self.anim_in.setStartValue(0.0)
             self.anim_in.setEndValue(1.0)
             self.anim_in.setEasingCurve(QEasingCurve.Type.InQuad)
+            self.anim_in.finished.connect(self._finish_list_fade)
             self.anim_in.start()
             
         self.anim_out.finished.connect(on_fade_out_finished)
         self.anim_out.start()
+
+    def _finish_list_fade(self):
+        anim = self.anim_in or self.anim_out
+        if anim and self.file_list.graphicsEffect() is anim.targetObject():
+            self.file_list.setGraphicsEffect(None)
+        self.anim_in = self.anim_out = None
 
     def _art_pixel_area(self, path):
         if not path or not os.path.exists(path):
@@ -182,11 +217,14 @@ class PlaylistViewManager:
             self.file_list.setUpdatesEnabled(False)
             try:
                 end = min(total, index + limit)
+                items = []
                 while index < end and generation == self._populate_generation:
                     item = make_item(rows[index])
                     if item:
-                        self.file_list.addItem(item)
+                        items.append(item)
                     index += 1
+                if generation == self._populate_generation:
+                    self.file_list.model().appendItems(items)
             finally:
                 self.file_list.setUpdatesEnabled(True)
 
@@ -211,7 +249,6 @@ class PlaylistViewManager:
             item = self.file_list.item(row)
             if item:
                 self.file_list.scrollToItem(item, self.file_list.ScrollHint.PositionAtCenter)
-                QApplication.processEvents()
                 return
         if attempts > 0:
             QTimer.singleShot(16, lambda: self._scroll_to_row_when_available(row, attempts - 1))
@@ -270,7 +307,8 @@ class PlaylistViewManager:
     def _load_header_art_async(self, art_path, fallback_pixmap=None, update_background=True, background_delay_ms=0):
         self._header_art_request += 1
         request_id = self._header_art_request
-        self._header_background_delays[request_id] = max(0, int(background_delay_ms or 0))
+        self._header_art_pool.clear()
+        self._header_background_delay = max(0, int(background_delay_ms or 0))
 
         if fallback_pixmap and not fallback_pixmap.isNull():
             self.ui.header.set_image(fallback_pixmap)
@@ -293,16 +331,16 @@ class PlaylistViewManager:
 
     def _cancel_header_art_async(self):
         self._header_art_request += 1
-        self._header_background_delays.clear()
+        self._header_art_pool.clear()
 
     def _on_header_art_loaded(self, request_id, art_path, image, update_background):
         if request_id != self._header_art_request or image.isNull():
             return
-        delay_ms = self._header_background_delays.pop(request_id, 0)
+        delay_ms = self._header_background_delay
         pixmap = QPixmap.fromImage(image)
         if pixmap.isNull():
             return
-        self.ui.header.set_image(pixmap, source_path=art_path)
+        self.ui.header.set_image(pixmap, source_path=art_path, source_image=image)
         self.ui.header.set_compact(False)
         if update_background:
             self._emit_background_update(pixmap, delay_ms)
@@ -455,7 +493,22 @@ class PlaylistViewManager:
 
         return fallback_pixmap, None
 
-    def load_directory_view(self, path, header_pixmap=None, target_file=None, animate=True, duration=250, background_delay_ms=0):
+    def locate_track(self, path, target):
+        self._search_debounce_timer.stop()
+        self._directory_pool.clear()
+        job = _DirectoryJob(self._next_population_generation(), path, target)
+        job.signals.ready.connect(self._directory_ready, Qt.ConnectionType.QueuedConnection)
+        self._directory_pool.start(job)
+
+    def _directory_ready(self, generation, path, target, folders, files):
+        if generation != self._populate_generation or self.tab.view_mode != "browser":
+            return
+        if self.logic.current_path != path:
+            return
+        self.load_directory_view(path, target_file=target, content=(folders, files))
+
+    def load_directory_view(self, path, header_pixmap=None, target_file=None, animate=True,
+                            duration=250, background_delay_ms=0, content=None):
         # Disable virtualizer during population, re-enable after
         self.tab.list_virtualizer.set_enabled(False)
         self.tab.list_virtualizer.bump_generation()
@@ -496,36 +549,42 @@ class PlaylistViewManager:
             self.file_list.clear()
             row_h = int(84 * self.tab.global_zoom)
             
-            folders, files = self.logic.get_current_folder_content()
+            folders, files = content if content is not None else self.logic.get_current_folder_content()
 
+            items = []
             for f in folders:
                 info_text = self._folder_info_text(f)
-                item = QListWidgetItem()
+                item = PlaylistModelItem()
                 item.setData(Qt.ItemDataRole.DisplayRole, os.path.basename(f))
                 item.setData(Qt.ItemDataRole.UserRole, f)
                 item.setData(ROLE_ITEM_TYPE, "dir")
                 item.setData(ROLE_SUBTITLE, info_text)
                 item.setSizeHint(QSize(100, row_h))
-                self.file_list.addItem(item)
+                items.append(item)
 
             for f in files:
                 title, artist, album, duration, ext = self.logic.get_metadata(f)
                 info_tech = f"{duration} | {ext}"
-                item = QListWidgetItem()
+                item = PlaylistModelItem()
                 item.setData(Qt.ItemDataRole.DisplayRole, title)
                 item.setData(Qt.ItemDataRole.UserRole, f)
                 item.setData(ROLE_ITEM_TYPE, "file")
                 item.setData(ROLE_SUBTITLE, artist)
                 item.setData(ROLE_INFO, info_tech)
                 item.setSizeHint(QSize(100, row_h))
-                self.file_list.addItem(item)
+                items.append(item)
 
+            self.file_list.model().appendItems(items)
             if target_file:
-                for i in range(self.file_list.count()):
-                    item = self.file_list.item(i)
-                    if item and item.data(Qt.ItemDataRole.UserRole) == target_file:
-                        self.file_list.scrollToItem(item, self.file_list.ScrollHint.PositionAtCenter)
-                        QApplication.processEvents()
+                target = os.path.normcase(os.path.normpath(target_file))
+                for row, item in enumerate(items):
+                    value = item.data(Qt.ItemDataRole.UserRole)
+                    if os.path.normcase(os.path.normpath(value)) == target:
+                        index = self.file_list.model().index(row, 0)
+                        if item.data(ROLE_ITEM_TYPE) == "file":
+                            self.file_list.setCurrentIndex(index)
+                        self.file_list.scrollTo(index, self.file_list.ScrollHint.PositionAtCenter)
+                        self.tab._scroll_on_hide = self.file_list.verticalScrollBar().value()
                         break
 
             # Activate virtualizer to load artwork for visible rows
@@ -564,7 +623,7 @@ class PlaylistViewManager:
         def make_song_item(row):
             title, artist, duration, ext, f = row
             info_tech = f"{duration} | {ext}"
-            item = QListWidgetItem()
+            item = PlaylistModelItem()
             item.setData(Qt.ItemDataRole.DisplayRole, title)
             item.setData(Qt.ItemDataRole.UserRole, f)
             item.setData(ROLE_ITEM_TYPE, "file")
@@ -604,7 +663,7 @@ class PlaylistViewManager:
             count = len(data['songs'])
             art_file = data['art_file']
             info_text = f"{count} songs"
-            item = QListWidgetItem()
+            item = PlaylistModelItem()
             item.setData(Qt.ItemDataRole.DisplayRole, album_name)
             item.setData(Qt.ItemDataRole.UserRole, album_name)
             item.setData(ROLE_ITEM_TYPE, "album_group")
@@ -648,7 +707,7 @@ class PlaylistViewManager:
                 def make_album_song_item(f):
                     title, artist, album, duration, ext = self.logic.get_metadata(f)
                     info_tech = f"{duration} | {ext}"
-                    item = QListWidgetItem()
+                    item = PlaylistModelItem()
                     item.setData(Qt.ItemDataRole.DisplayRole, title)
                     item.setData(Qt.ItemDataRole.UserRole, f)
                     item.setData(ROLE_ITEM_TYPE, "file")
@@ -691,7 +750,7 @@ class PlaylistViewManager:
             count = row['cnt']
             art_file = row['art_file']
             info_text = f"{count} songs"
-            item = QListWidgetItem()
+            item = PlaylistModelItem()
             item.setData(Qt.ItemDataRole.DisplayRole, artist_name)
             item.setData(Qt.ItemDataRole.UserRole, artist_name)
             item.setData(ROLE_ITEM_TYPE, "artist_group")
@@ -738,7 +797,7 @@ class PlaylistViewManager:
                 def make_artist_song_item(row):
                     title, artist, album, duration, ext, f = row
                     info_tech = f"{duration} | {ext}"
-                    item = QListWidgetItem()
+                    item = PlaylistModelItem()
                     item.setData(Qt.ItemDataRole.DisplayRole, title)
                     item.setData(Qt.ItemDataRole.UserRole, f)
                     item.setData(ROLE_ITEM_TYPE, "file")
@@ -779,7 +838,7 @@ class PlaylistViewManager:
         self.file_list.clear()
         
         if not queue_list:
-            item = QListWidgetItem()
+            item = PlaylistModelItem()
             item.setData(Qt.ItemDataRole.DisplayRole, "Queue is empty")
             item.setData(ROLE_ITEM_TYPE, "separator")
             item.setFlags(Qt.ItemFlag.NoItemFlags)
@@ -788,10 +847,11 @@ class PlaylistViewManager:
             return
 
         row_h = int(28 * self.tab.global_zoom)
+        items = []
         for f in queue_list:
             title, artist, album, duration, ext = self.logic.get_metadata(f)
             info_tech = f"{duration} | {ext}"
-            item = QListWidgetItem()
+            item = PlaylistModelItem()
             item.setData(Qt.ItemDataRole.DisplayRole, title)
             item.setData(Qt.ItemDataRole.UserRole, f)
             item.setData(ROLE_ITEM_TYPE, "file")
@@ -800,7 +860,8 @@ class PlaylistViewManager:
             if f == current_song_path:
                 item.setData(ROLE_IS_CURRENT, True)
             item.setSizeHint(QSize(100, row_h))
-            self.file_list.addItem(item)
+            items.append(item)
+        self.file_list.model().appendItems(items)
 
         self.tab.list_virtualizer.set_enabled(True)
 
@@ -834,7 +895,7 @@ class PlaylistViewManager:
         def make_song_item(row):
             title, artist, duration, ext, f = row
             info_tech = f"{duration} | {ext}"
-            item = QListWidgetItem()
+            item = PlaylistModelItem()
             item.setData(Qt.ItemDataRole.DisplayRole, title)
             item.setData(Qt.ItemDataRole.UserRole, f)
             item.setData(ROLE_ITEM_TYPE, "file")
@@ -879,7 +940,7 @@ class PlaylistViewManager:
         sep_h = int(18 * self.tab.global_zoom) 
 
         def _add_sep(title):
-            s = QListWidgetItem()
+            s = PlaylistModelItem()
             s.setData(Qt.ItemDataRole.DisplayRole, title)
             s.setData(ROLE_ITEM_TYPE, "separator")
             s.setFlags(Qt.ItemFlag.NoItemFlags)
@@ -890,7 +951,7 @@ class PlaylistViewManager:
             _add_sep("Albums")
             for folder in sorted(list(matched_albums)):
                 info_text = self._folder_info_text(folder)
-                item = QListWidgetItem()
+                item = PlaylistModelItem()
                 item.setData(Qt.ItemDataRole.DisplayRole, os.path.basename(folder))
                 item.setData(Qt.ItemDataRole.UserRole, folder)
                 item.setData(ROLE_ITEM_TYPE, "dir")
@@ -904,7 +965,7 @@ class PlaylistViewManager:
                 _add_sep("Folders")
                 for folder in sorted(pure_folders):
                     info_text = self._folder_info_text(folder)
-                    item = QListWidgetItem()
+                    item = PlaylistModelItem()
                     item.setData(Qt.ItemDataRole.DisplayRole, os.path.basename(folder))
                     item.setData(Qt.ItemDataRole.UserRole, folder)
                     item.setData(ROLE_ITEM_TYPE, "dir")
@@ -917,7 +978,7 @@ class PlaylistViewManager:
             for f in matched_songs[:100]:
                 title, artist, album, duration, ext = self.logic.get_metadata(f)
                 info_tech = f"{duration} | {ext}"
-                item = QListWidgetItem()
+                item = PlaylistModelItem()
                 item.setData(Qt.ItemDataRole.DisplayRole, title)
                 item.setData(Qt.ItemDataRole.UserRole, f)
                 item.setData(ROLE_ITEM_TYPE, "file")

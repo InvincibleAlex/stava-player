@@ -1,4 +1,4 @@
-from PyQt6.QtWidgets import QPushButton, QLabel, QGraphicsOpacityEffect, QApplication
+from PyQt6.QtWidgets import QPushButton, QLabel, QGraphicsOpacityEffect
 from PyQt6.QtCore import QTimer, QPropertyAnimation, QEasingCurve, QParallelAnimationGroup, QRect, QPoint, Qt
 from PyQt6.QtGui import QPainter, QColor, QLinearGradient, QBrush, QPainterPath, QPixmap
 
@@ -211,8 +211,9 @@ class PlaylistTabAnimations:
 
     def stop_page_fade_transition(self):
         for anim in (self._page_fade_out_anim, self._page_fade_in_anim):
-            if anim and anim.state() == QPropertyAnimation.State.Running:
+            if anim:
                 anim.stop()
+                anim.deleteLater()
         self._page_fade_out_anim = None
         self._page_fade_in_anim = None
         self.cleanup_page_fade_effects()
@@ -432,11 +433,10 @@ class PlaylistTabAnimations:
         # "doar daca plecam de pe dashboard", deci intoarcerea inapoi la
         # dashboard (din Folders, All Songs, Albums, Artists etc.) se facea
         # instant, fara fade.
+        self.stop_page_fade_transition()
         if current_widget is target_widget:
             update_func()
             return
-
-        self.stop_page_fade_transition()
 
         out_effect = QGraphicsOpacityEffect(current_widget)
         out_effect.setOpacity(1.0)
@@ -495,14 +495,13 @@ class PlaylistTabAnimations:
         start_rect = header_rect if header_rect else self._playlist_global_rect(self.tab.ui.header)
         end_rect = None
 
-        QApplication.processEvents()
+        self.tab.view_manager.settle_playlist_layout()
 
         zoom = getattr(self.tab, 'global_zoom', 1.0)
         for index in range(self.tab.file_list.count()):
             item = self.tab.file_list.item(index)
             if item.data(Qt.ItemDataRole.UserRole) == target_id:
                 self.tab.file_list.scrollToItem(item, self.tab.file_list.ScrollHint.PositionAtCenter)
-                QApplication.processEvents()
 
                 item_rect = self.tab.file_list.visualItemRect(item)
                 if item_rect.isValid():
@@ -543,7 +542,7 @@ class PlaylistTabAnimations:
             header_widget.parentWidget().layout().activate()
             header_widget.parentWidget().adjustSize()
 
-        QApplication.processEvents()
+        self.tab.view_manager.settle_playlist_layout()
 
         header_rect = self._playlist_global_rect(header_widget)
         if self.tab.isVisible():
@@ -585,8 +584,6 @@ class PlaylistTabAnimations:
 
         def finish():
             self._cleanup_playlist_hierarchy_animation()
-            if hasattr(header_widget, 'reload_high_quality'):
-                header_widget.reload_high_quality()
             if hasattr(header_widget, 'set_content_opacity'):
                 header_widget.set_content_opacity(1.0)
                 header_widget.update()
@@ -632,7 +629,7 @@ class PlaylistTabAnimations:
             if getattr(header_widget, 'source_image', None) and not header_widget.source_image.isNull():
                 pixmap = QPixmap.fromImage(header_widget.source_image)
             elif getattr(header_widget, 'pixmap', None) and not header_widget.pixmap.isNull():
-                pixmap = header_widget.pixmap.copy()
+                pixmap = QPixmap(header_widget.pixmap)
         if not pixmap or pixmap.isNull():
             return
 

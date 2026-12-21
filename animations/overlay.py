@@ -65,11 +65,13 @@ class TransitionOverlay(QLabel):
                 painter.drawPixmap(x, y, scaled)
             
         elif self.render_mode == "cover":
-            # Artwork: Păstrăm proporțiile, tăiem marginile, centrat
-            scaled = self.pixmap().scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)
-            x = (self.width() - scaled.width()) // 2
-            y = (self.height() - scaled.height()) // 2
-            painter.drawPixmap(x, y, scaled)
+            # Păstrăm centrul și decupajul, fără o copie scalată la fiecare cadru.
+            source = self.pixmap()
+            size = source.size().scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatioByExpanding)
+            x = (self.width() - size.width()) // 2
+            y = (self.height() - size.height()) // 2
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            painter.drawPixmap(x, y, size.width(), size.height(), source)
         elif self.render_mode == "aspect_left":
             # Text: Păstrăm proporțiile, aliniat la STÂNGA și CENTRAT VERTICAL
             scaled = self.pixmap().scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)

@@ -20,10 +20,12 @@ class PlaylistHeader(QWidget):
         self._content_opacity = 1.0 # Opacitate pentru animații
         self.setStyleSheet("background: transparent;")
 
-    def set_image(self, pixmap, source_path=None):
+    def set_image(self, pixmap, source_path=None, source_image=None):
         self.pixmap = pixmap
         self.image_source_path = source_path if source_path else None
-        if self.image_source_path:
+        if source_image is not None:
+            self.source_image = source_image
+        elif self.image_source_path:
             self._load_source_image()
         elif self.pixmap and not self.pixmap.isNull():
             self.source_image = self.pixmap.toImage()
@@ -44,11 +46,6 @@ class PlaylistHeader(QWidget):
             return False
         self.source_image = image
         return True
-
-    def reload_high_quality(self):
-        if self._load_source_image():
-            self.pixmap = QPixmap(self.image_source_path)
-            self.update()
 
     def set_compact(self, is_compact):
         self.is_compact = is_compact
@@ -131,7 +128,6 @@ class PlaylistHeader(QWidget):
             new_w = event.size().width()
             if old_w != new_w:
                 self.update_geometry_state()
-        self.update()
         super().resizeEvent(event)
         self.update() # Forțăm redesenarea background-ului curbat
 
