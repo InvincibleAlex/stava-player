@@ -447,24 +447,36 @@ class _ArtLoadJob(QRunnable):
 
 class ArtworkCache:
     """LRU cache mapping art_path → QPixmap (already rounded/cropped)."""
-    def __init__(self, max_size=300):
+    def __init__(self, max_size=300, max_bytes=32 * 1024 * 1024):
         self._store = OrderedDict()
         self._max = max_size
+        self._max_bytes = max_bytes
+        self._bytes = 0
 
     def get(self, key):
-        if key not in self._store:
+        entry = self._store.get(key)
+        if entry is None:
             return None
-        val = self._store.pop(key)
-        self._store[key] = val   # move to end (most recent)
-        return val
+        self._store.move_to_end(key)
+        return entry[0]
 
     def put(self, key, value):
-        self._store[key] = value
-        while len(self._store) > self._max:
-            self._store.popitem(last=False)
+        # Physical pixel storage, excluding platform-specific overhead.
+        size = value.width() * value.height() * ((value.depth() + 7) // 8)
+        previous = self._store.pop(key, None)
+        if previous:
+            self._bytes -= previous[1]
+        if size > self._max_bytes:
+            return
+        self._store[key] = (value, size)
+        self._bytes += size
+        while len(self._store) > self._max or self._bytes > self._max_bytes:
+            _, (_, removed) = self._store.popitem(last=False)
+            self._bytes -= removed
 
     def clear(self):
         self._store.clear()
+        self._bytes = 0
 
 
 class PlaylistDelegate(QStyledItemDelegate):
@@ -709,6 +721,7 @@ class ListVirtualizer(QObject):
         self.art_path_resolver = art_path_resolver
         self.cache = ArtworkCache(300)
         self.loading = {}
+        self._decorated = set()
         self._visible_range = None
         self.generation = 0
         self.pool = QThreadPool()
@@ -742,7 +755,14 @@ class ListVirtualizer(QObject):
         self.generation += 1
         self.pool.clear()
         self.loading.clear()
+        self._release_outside(set())
         self._visible_range = None
+
+    def _release_outside(self, nearby):
+        # Rows otherwise keep pixmaps alive even after LRU eviction.
+        for item in self._decorated - nearby:
+            item.setData(Qt.ItemDataRole.DecorationRole, None)
+        self._decorated.intersection_update(nearby)
 
     def _on_scroll(self):
         if self._enabled:
@@ -777,6 +797,8 @@ class ListVirtualizer(QObject):
         if only_if_changed and self._visible_range == visible:
             return
         self._visible_range = visible
+        window = range(max(0, start_row - 15), min(self.lw.count(), last_row + 16))
+        self._release_outside({self.lw.item(i) for i in window})
         for row in range(start_row, last_row + 1):
             self._request(row)
         for row in range(max(0, start_row - 15), start_row):
@@ -811,6 +833,7 @@ class ListVirtualizer(QObject):
         # In cache?
         cached = self.cache.get(art_path)
         if cached is not None:
+            self._decorated.add(item)
             item.setData(Qt.ItemDataRole.DecorationRole, cached)
             self.lw.update(self.lw.model().index(row, 0))
             return
@@ -829,7 +852,11 @@ class ListVirtualizer(QObject):
         if gen != self.generation or not self._alive():
             return
         rows = self.loading.pop(art_path, ())
-        if image.isNull():
+        if image.isNull() or self._visible_range is None:
+            return
+        first, last, _ = self._visible_range
+        rows = [r for r in rows if first - 15 <= r <= last + 15]
+        if not rows:
             return
         pix = QPixmap.fromImage(image)
         if pix.isNull():
@@ -838,5 +865,6 @@ class ListVirtualizer(QObject):
         for row in rows:
             item = self.lw.item(row)
             if item and item.data(ROLE_ART_PATH) == art_path:
+                self._decorated.add(item)
                 item.setData(Qt.ItemDataRole.DecorationRole, pix)
                 self.lw.update(self.lw.model().index(row, 0))

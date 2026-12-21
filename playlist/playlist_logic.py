@@ -1,3 +1,4 @@
+from collections import OrderedDict
 import os
 import time
 from .playlist_scanner import PlaylistScanner
@@ -8,6 +9,27 @@ from audio.audio_engine import AudioEngine # Pentru unpack static
 from core.utils import get_cache_root
 import mutagen
 
+class _LookupCache(OrderedDict):
+    """UI-thread cache for values that can be read back from disk or SQLite."""
+    def __init__(self, limit):
+        super().__init__()
+        self.limit = limit
+
+    def __getitem__(self, key):
+        value = super().__getitem__(key)
+        self.move_to_end(key)
+        return value
+
+    def get(self, key, default=None):
+        return self[key] if key in self else default
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key, value)
+        self.move_to_end(key)
+        if len(self) > self.limit:
+            self.popitem(last=False)
+
+
 class PlaylistLogic:
     def __init__(self):
         self.library_root = None
@@ -16,11 +38,11 @@ class PlaylistLogic:
         self.forward_stack = []
         
         # --- CACHE PENTRU METADATE ---
-        self.meta_cache = {}    # {filepath: (title, artist, album, duration, ext)}
+        self.meta_cache = _LookupCache(8192)    # {filepath: (title, artist, album, duration, ext)}
         self.albums_cache = {}  # {album_name: {'songs': [], 'art_file': path}}
         self.artists_cache = {} # {artist_name: {'songs': [], 'art_file': path}}
-        self.art_paths_cache = {} # {filepath: path_to_cached_jpg}
-        self.folder_art_paths_cache = {} # {folder_path: best_art_path or ""}
+        self.art_paths_cache = _LookupCache(8192) # {filepath: path_to_cached_jpg}
+        self.folder_art_paths_cache = _LookupCache(2048) # {folder_path: best_art_path or ""}
         self.all_songs_metadata_cache = None
         self.artists_list_cache = None
 
