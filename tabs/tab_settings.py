@@ -460,7 +460,7 @@ class SettingsTab(QWidget):
         audio_ext = ", ".join(ext.lstrip(".") for ext in PlaylistScanner.AUDIO_EXT)
         cue_ext = ", ".join(ext.lstrip(".") for ext in PlaylistScanner.CUE_EXT)
 
-        add_info_row("Versiune:", "1.10.0")
+        add_info_row("Versiune:", "2.0.0")
         self._version_runtime = add_info_row("Runtime:", "")
         self._version_qt = add_info_row("Interfață:", "")
         add_info_row("Bibliotecă audio:", "BASS (un4seen) — bass.dll / libbass")
@@ -1118,6 +1118,8 @@ class SettingsTab(QWidget):
         for animation in (self._settings_fade_out_anim, self._settings_fade_in_anim):
             if animation and animation.state() == QPropertyAnimation.State.Running:
                 animation.stop()
+            if animation:
+                animation.deleteLater()
         self._settings_fade_out_anim = None
         self._settings_fade_in_anim = None
         self._cleanup_settings_fade_effects()

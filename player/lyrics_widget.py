@@ -1,3 +1,4 @@
+from bisect import bisect_right
 import re
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QLabel, QScrollArea, QScroller, QGraphicsOpacityEffect, QScrollerProperties
 from PyQt6.QtCore import Qt, QPropertyAnimation, QEasingCurve, QPoint, QParallelAnimationGroup, pyqtSignal, QEvent, QTimer
@@ -88,6 +89,7 @@ class LyricsSlidingWidget(QWidget):
         # Poziționare inițială
         self.lbl_art.move(0, 0)
         
+        self._timestamps = []
         self.lines = [] # Listă de tupluri (timestamp, widget)
         self.current_line_index = -1
 
@@ -227,6 +229,7 @@ class LyricsSlidingWidget(QWidget):
             if item.widget():
                 item.widget().deleteLater()
         
+        self._timestamps = []
         self.lines = []
         self.current_line_index = -1
         
@@ -263,6 +266,7 @@ class LyricsSlidingWidget(QWidget):
                 lw.set_theme_colors(self.active_color, self.inactive_color) # 🔥 Aplicăm culorile curente
                 lw.clicked_with_time.connect(self.seek_requested.emit)
                 self.text_layout.addWidget(lw)
+                self._timestamps.append(ts)
                 self.lines.append((ts, lw))
         else:
             # Fallback: Text simplu (nesincronizat)
@@ -284,13 +288,8 @@ class LyricsSlidingWidget(QWidget):
         if not self.lines or not self.lyrics_visible: return
         
         # Găsim linia activă (ultima care a trecut de timpul curent)
-        active_idx = -1
-        for i, (ts, _) in enumerate(self.lines):
-            if ts <= current_time + 0.2: # Toleranță mică pentru sync vizual
-                active_idx = i
-            else:
-                break
-        
+        active_idx = bisect_right(self._timestamps, current_time + 0.2) - 1
+
         if active_idx != self.current_line_index:
             # Dezactivăm vechea linie
             if self.current_line_index >= 0 and self.current_line_index < len(self.lines):

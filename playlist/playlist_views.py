@@ -906,8 +906,8 @@ class PlaylistViewManager:
 
         row_h = int(28 * self.tab.global_zoom)
         items = []
-        for f in queue_list:
-            title, artist, album, duration, ext = self.logic.get_metadata(f)
+        for f, metadata in zip(queue_list, self.logic.iter_queue_metadata(queue_list)):
+            title, artist, album, duration, ext = metadata
             info_tech = f"{duration} | {ext}"
             item = PlaylistModelItem()
             item.setData(Qt.ItemDataRole.DisplayRole, title)
@@ -1026,13 +1026,9 @@ class PlaylistViewManager:
                     count, seconds = stats[path]
                     subtitle = f"{count} | {self.logic.format_seconds(seconds)}"
             else:
-                path, title, artist, album, duration, art = entry
+                path = entry["path"]
                 if path not in self.logic.meta_cache:
-                    source = PlaylistScanner.resolve_audio_path(path)
-                    ext = os.path.splitext(source)[1].upper().replace(".", "")
-                    self.logic.meta_cache[path] = (title, artist, album, duration or 0, ext)
-                    if art:
-                        self.logic.art_paths_cache[path] = art
+                    self.logic._cache_metadata_row(path, entry)
                 title, subtitle, _, duration, ext = self.logic.get_metadata(path)
                 item.setData(ROLE_INFO, f"{duration} | {ext}")
             item.setData(Qt.ItemDataRole.DisplayRole, title)

@@ -176,25 +176,47 @@ class PlaylistLogic:
         
         return meta
 
-    def get_metadata(self, filepath):
-        """ Returnează metadatele din DB (Rapid) sau scanează (Lent + Save) """
-        # 1. Memory Cache (Cel mai rapid)
-        if filepath in self.meta_cache:
-            cached = self.meta_cache[filepath]
-            return (cached[0], cached[1], cached[2], self.format_seconds(cached[3]), cached[4])
+    def _cache_metadata_row(self, filepath, row):
+        source = PlaylistScanner.resolve_audio_path(filepath)
+        ext = os.path.splitext(source)[1].upper().replace(".", "")
+        if row["art_path"]:
+            self.art_paths_cache[filepath] = row["art_path"]
+        data = (row["title"], row["artist"], row["album"], row["duration"] or 0.0, ext)
+        self.meta_cache[filepath] = data
+        return data
 
-        # 2. Verificăm DB
-        row = self.db.fetch_one("SELECT title, artist, album, duration, art_path FROM songs WHERE path = ?", (filepath,))
-        if row:
-            source_path = PlaylistScanner.resolve_audio_path(filepath)
-            ext = os.path.splitext(source_path)[1].upper().replace(".", "")
-            if row['art_path']:
-                self.art_paths_cache[filepath] = row['art_path']
-            
-            # Salvăm în memory cache (cu durată raw)
-            self.meta_cache[filepath] = (row['title'], row['artist'], row['album'], row['duration'] or 0.0, ext)
-            dur_str = self.format_seconds(row['duration'])
-            return (row['title'], row['artist'], row['album'], dur_str, ext)
+    def iter_queue_metadata(self, paths):
+        """Read only missing rows in bounded batches, preserving order and duplicates."""
+        for start in range(0, len(paths), 400):
+            batch = paths[start:start + 400]
+            known = {path: self.meta_cache.get(path) for path in batch}
+            missing = [path for path, data in known.items() if data is None]
+            if missing:
+                marks = ",".join("?" for _ in missing)
+                rows = self.db.fetch_all(
+                    f"SELECT path,title,artist,album,duration,art_path FROM songs WHERE path IN ({marks})",
+                    missing,
+                )
+                for row in rows:
+                    path = row["path"]
+                    known[path] = self._cache_metadata_row(path, row)
+            for path in batch:
+                data = known[path]
+                if data is None:
+                    yield self.get_metadata(path)
+                else:
+                    title, artist, album, duration, ext = data
+                    yield title, artist, album, self.format_seconds(duration), ext
+
+    def get_metadata(self, filepath):
+        data = self.meta_cache.get(filepath)
+        if data is None:
+            row = self.db.fetch_one("SELECT title, artist, album, duration, art_path FROM songs WHERE path = ?", (filepath,))
+            if row:
+                data = self._cache_metadata_row(filepath, row)
+        if data is not None:
+            title, artist, album, duration, ext = data
+            return title, artist, album, self.format_seconds(duration), ext
 
         # 3. Fallback: Scanare fizică + Salvare în DB
         meta = self.ingest_metadata(filepath)
@@ -589,7 +611,7 @@ class PlaylistLogic:
             """
             SELECT title, artist, album, path, play_count
             FROM songs
-            WHERE COALESCE(play_count, 0) > 0
+            WHERE play_count > 0
             ORDER BY play_count DESC, COALESCE(listened_seconds, 0) DESC, title COLLATE NOCASE
             LIMIT 1
             """
@@ -598,7 +620,7 @@ class PlaylistLogic:
             """
             SELECT title, artist, album, path, skip_count
             FROM songs
-            WHERE COALESCE(skip_count, 0) > 0
+            WHERE skip_count > 0
             ORDER BY skip_count DESC, title COLLATE NOCASE
             LIMIT 1
             """
@@ -607,7 +629,7 @@ class PlaylistLogic:
             """
             SELECT artist, COALESCE(SUM(play_count), 0) AS total_plays, COALESCE(SUM(listened_seconds), 0) AS total_listened_seconds
             FROM songs
-            WHERE artist IS NOT NULL AND artist != ''
+            WHERE artist != '' AND (play_count != 0 OR listened_seconds != 0)
             GROUP BY artist
             HAVING COALESCE(SUM(play_count), 0) > 0 OR COALESCE(SUM(listened_seconds), 0) > 0
             ORDER BY total_plays DESC, total_listened_seconds DESC, artist COLLATE NOCASE
@@ -618,7 +640,7 @@ class PlaylistLogic:
             """
             SELECT album, artist, COALESCE(SUM(play_count), 0) AS total_plays, COALESCE(SUM(listened_seconds), 0) AS total_listened_seconds
             FROM songs
-            WHERE album IS NOT NULL AND album != ''
+            WHERE album != '' AND (play_count != 0 OR listened_seconds != 0)
             GROUP BY album, artist
             HAVING COALESCE(SUM(play_count), 0) > 0 OR COALESCE(SUM(listened_seconds), 0) > 0
             ORDER BY total_plays DESC, total_listened_seconds DESC, album COLLATE NOCASE
@@ -629,7 +651,7 @@ class PlaylistLogic:
             """
             SELECT title, artist, album, path, last_played
             FROM songs
-            WHERE COALESCE(last_played, 0) > 0
+            WHERE last_played > 0
             ORDER BY last_played DESC
             LIMIT 1
             """

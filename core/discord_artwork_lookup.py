@@ -17,7 +17,7 @@ class DiscordArtworkLookup:
     CACHE_DIR_NAME = "discord_artwork"
     SUCCESS_TTL_SECONDS = 30 * 24 * 60 * 60
     MISS_TTL_SECONDS = 24 * 60 * 60
-    USER_AGENT = "StavaPlayer/1.0 (Discord artwork lookup; contact: local-app)"
+    USER_AGENT = "StavaPlayer/2.0.0 (Discord artwork lookup; contact: local-app)"
 
     def __init__(self):
         self.cancelled = lambda: False

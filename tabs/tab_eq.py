@@ -1125,8 +1125,9 @@ class EqTab(QWidget):
             return
             
         # Oprim o eventuală animație aflată în derulare
-        if hasattr(widget, '_dim_anim') and widget._dim_anim.state() == QPropertyAnimation.State.Running:
+        if getattr(widget, '_dim_anim', None):
             widget._dim_anim.stop()
+            widget._dim_anim.deleteLater()
             
         anim = QPropertyAnimation(effect, b"opacity", widget)
         anim.setDuration(250) # Sincronizat cu graficul (250ms)

@@ -4,6 +4,33 @@ from PyQt6.QtGui import QPixmap
 
 from .overlay import TransitionOverlay
 
+class _StackFadeEffect(QGraphicsOpacityEffect):
+    """Composite one transparent frame per page, including child dim effects."""
+    def capture(self, stack):
+        page = stack.currentWidget()
+        self._frame = None
+        if not any(effect.isEnabled() and effect.parent().isVisibleTo(page)
+                   for effect in page.findChildren(QGraphicsOpacityEffect)
+                   if hasattr(effect.parent(), "isVisibleTo")):
+            return
+        self.setEnabled(False)
+        try:
+            self._frame = stack.grab()
+        finally:
+            self.setEnabled(True)
+
+    def draw(self, painter):
+        if self._frame is None:
+            super().draw(painter)
+            return
+        if self.opacity() <= 0:
+            return
+        painter.save()
+        painter.setOpacity(self.opacity())
+        painter.drawPixmap(self.parent().rect(), self._frame)
+        painter.restore()
+
+
 class AnimationManager:
     # Durata de referinta a fade-urilor. Restul se deriva din ea, pastrand
     # proportiile alese vizual: la valoarea implicita ies exact duratele
@@ -499,7 +526,8 @@ class AnimationManager:
         if not self._stack_fade:
             if old_widget is new_widget:
                 return
-            effect = QGraphicsOpacityEffect(stack)
+            effect = _StackFadeEffect(stack)
+            effect.capture(stack)
             effect.setOpacity(1.0)
             stack.setGraphicsEffect(effect)
             self._stack_fade = QPropertyAnimation(effect, b"opacity", stack)
@@ -525,6 +553,7 @@ class AnimationManager:
         if self._stack_fade.endValue() == 0:
             # showEvent din Playlist stabilizează deja layout-ul și scroll-ul.
             self.main.right_stack.setCurrentIndex(self._stack_target)
+            self._stack_fade.targetObject().capture(self.main.right_stack)
             self._fade_stack_to(1.0)
         else:
             self.cancel_stack_switch()
