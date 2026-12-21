@@ -333,13 +333,68 @@ class MainApp(QMainWindow):
     def _init_timers(self):
         self.timer = QTimer(self)
         self.timer.setTimerType(Qt.TimerType.PreciseTimer)
-        ui_refresh_ms = self.settings.value("ui_refresh_ms", 0, type=int)
-        if ui_refresh_ms <= 0:
-            ui_refresh_ms = self._detect_ui_refresh_interval_ms()
-        ui_refresh_ms = max(6, min(50, ui_refresh_ms))
-        self.timer.setInterval(ui_refresh_ms)
         self.timer.timeout.connect(self.playback.update_ui_loop)
-        self.timer.start()
+        self._refresh_override = self.settings.value("ui_refresh_ms", 0, type=int)
+        self._display_refresh = QTimer(self)
+        self._display_refresh.setSingleShot(True)
+        self._display_refresh.timeout.connect(self._screen_changed)
+        if self.windowHandle():
+            self.windowHandle().screenChanged.connect(lambda _: self._display_refresh.start(0))
+        self._sync_display_state()
+
+    def set_refresh_interval(self, value):
+        self._refresh_override = value
+        self._sync_display_state()
+
+    def event(self, event):
+        handled = super().event(event)
+        if event.type() == QEvent.Type.DevicePixelRatioChange and hasattr(self, '_display_refresh'):
+            self._display_refresh.start(0)
+        return handled
+
+    def _screen_changed(self):
+        self._sync_display_state()
+        self.ui_playlist.playlist_delegate.refresh_display()
+        self.ui_player._update_dynamic_sizes()
+
+    def _sync_display_state(self):
+        if not hasattr(self, 'timer') or getattr(self, '_closing', False):
+            return
+        hidden = self.isMinimized() or not self.isVisible()
+        interval = self._refresh_override
+        if interval <= 0:
+            interval = self._detect_ui_refresh_interval_ms()
+        # BASS semnalează finalul independent. Păstrăm verificarea pentru
+        # statistici și pentru sursele fără suport nativ de final CUE.
+        if hidden:
+            interval = 250
+        else:
+            interval = max(6, min(50, interval))
+        if self.timer.interval() != interval or not self.timer.isActive():
+            self.timer.start(interval)
+        if getattr(self, '_display_hidden', None) != hidden:
+            self._display_hidden = hidden
+            self.bg_manager.set_suspended(hidden)
+            self.ui_player.lbl_title.set_suspended(hidden)
+            if not hidden:
+                if self.audio.stream and self.audio.state() == 3:
+                    position, _ = self.audio.get_position_info()
+                    self.ui_player.waveform.set_position(position)
+                    self.ui_player.update_timers(position)
+                self.playback.update_ui_loop()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._sync_display_state()
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        self._sync_display_state()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange:
+            self._sync_display_state()
 
     def _start_lazy_loading(self):
         saved_theme = self.settings.value("theme", "Dark", type=str)
@@ -667,12 +722,17 @@ class MainApp(QMainWindow):
         except (TypeError, ValueError):
             return
 
+        key = (factor, self.ui_eq is not None, self.ui_settings is not None)
+        if getattr(self, '_applied_zoom', None) == key:
+            return
+
         self._applying_zoom = True
         base_size = 10.0
         try:
             new_font = QApplication.font()
-            new_font.setPointSizeF(base_size * factor)
-            QApplication.setFont(new_font)
+            if new_font.pointSizeF() != base_size * factor:
+                new_font.setPointSizeF(base_size * factor)
+                QApplication.setFont(new_font)
 
             if hasattr(self, 'navbar') and hasattr(self.navbar, 'apply_zoom'):
                 self.navbar.apply_zoom(factor)
@@ -688,6 +748,7 @@ class MainApp(QMainWindow):
 
             if getattr(self, 'ui_settings', None):
                 self.ui_settings.set_zoom_factor(factor)
+            self._applied_zoom = key
         finally:
             self._applying_zoom = False
 
@@ -791,6 +852,8 @@ class MainApp(QMainWindow):
             self.bg_manager.handle_resize()
 
     def closeEvent(self, event):
+        self._closing = True
+        self.timer.stop()
         if getattr(self, 'ui_eq', None):
             self.ui_eq.force_restore_true_values_for_save()
         if hasattr(self, 'playback'):

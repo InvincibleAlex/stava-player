@@ -183,9 +183,7 @@ class EventsCoordinator:
         if key == "ui_refresh_ms":
             try: refresh_ms = int(value)
             except: refresh_ms = 0
-            if refresh_ms <= 0: refresh_ms = self.main._detect_ui_refresh_interval_ms()
-            refresh_ms = max(6, min(50, refresh_ms))
-            self.main.timer.setInterval(refresh_ms)
+            self.main.set_refresh_interval(refresh_ms)
         elif key == "fft_bars":
             try:
                 bars = int(value)

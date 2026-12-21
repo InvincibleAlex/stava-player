@@ -3,6 +3,13 @@ from PyQt6.QtGui import QPixmap, QPainter, QColor
 from PyQt6.QtWidgets import QGraphicsScene, QGraphicsPixmapItem, QGraphicsBlurEffect
 
 class BackgroundGenerator:
+    PROCESS_HEIGHT = 256
+
+    @staticmethod
+    def process_width(size):
+        aspect = size.width() / max(1, size.height())
+        return max(1, int(BackgroundGenerator.PROCESS_HEIGHT * aspect))
+
     @staticmethod
     def get_background_pixmap(target_pixmap, target_size):
         """ 
@@ -17,10 +24,8 @@ class BackgroundGenerator:
             # Nu lucrăm la rezoluția ecranului (prea lent și se văd detalii nedorite).
             # Lucrăm la o rezoluție fixă, mică, dar suficientă pentru culori (ex: 256px).
             
-            process_h = 256
-            # Calculăm lățimea necesară pentru a păstra aspect ratio-ul ferestrei țintă
-            aspect = target_size.width() / target_size.height() if target_size.height() > 0 else 1
-            process_w = int(process_h * aspect)
+            process_h = BackgroundGenerator.PROCESS_HEIGHT
+            process_w = BackgroundGenerator.process_width(target_size)
             process_size = QSize(process_w, process_h)
             
             # 1. Scalare Intermediară (Upscale de la 52px sau Downscale de la HD)

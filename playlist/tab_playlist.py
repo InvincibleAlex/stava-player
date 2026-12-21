@@ -667,14 +667,9 @@ class PlaylistTab(QWidget):
         
         # Actualizăm delegate-ul virtualizer
         self.playlist_delegate.set_zoom(factor)
-        row_h = self.playlist_delegate._row_height()
-        for i in range(self.file_list.count()):
-            item = self.file_list.item(i)
-            if item:
-                item.setSizeHint(QSize(100, row_h))
+        # Delegate-ul calculează înălțimea la cerere, inclusiv pentru separatoare.
+        self.file_list.scheduleDelayedItemsLayout()
         self.file_list.viewport().update()
-        if self.list_virtualizer._enabled:
-            self.list_virtualizer.load_visible()
 
         self._refresh_dashboard_button_styles()
         
@@ -682,8 +677,6 @@ class PlaylistTab(QWidget):
         if hasattr(self.ui, 'header'):
             self.ui.header.update_geometry_state()
         
-        # Forțăm recalcularea layout-ului listei
-        self.file_list.doItemsLayout()
         
         # Actualizăm butonul Add Sources (Welcome Page)
         if hasattr(self, 'btn_add'):

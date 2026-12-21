@@ -186,9 +186,12 @@ class PlaybackController:
             return
         curr, total = self.main.audio.get_position_info()
         state = self.main.audio.state()
-        self._update_spectrum(state == 1)
         if state == 1:
             self._accumulate_listened_progress(curr)
+        if state != 0 and self.main._display_hidden:
+            return
+        self._update_spectrum(state == 1)
+        if state == 1:
             self.main.ui_player.waveform.set_position(curr)
             self.main.ui_player.update_timers(curr)
         elif state == 0 and self._playing:

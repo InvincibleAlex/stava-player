@@ -498,12 +498,15 @@ class PlaylistDelegate(QStyledItemDelegate):
         self._music_pix = self._colored_svg(self._music_icon_path, self.icon_color.name(), s)
         self._music_stats_pix = self._colored_svg(self._music_icon_path, self.primary_color.name(), max(10, int(14 * self.zoom)))
 
-    @staticmethod
-    def _colored_svg(path, color_hex, size):
+    def refresh_display(self):
+        self._rebuild_fallback_icons()
+        self.parent().viewport().update()
+
+    def _colored_svg(self, path, color_hex, size):
         icon = IconHelper.get_colored_icon(path, color_hex, size=size)
         if icon.isNull():
             return QPixmap()
-        return icon.pixmap(size, size)
+        return icon.pixmap(QSize(size, size), self.parent().devicePixelRatioF())
 
     def set_colors(self, fg, primary, icon_color="#CCCCCC"):
         self.fg_color = QColor(fg)
@@ -524,12 +527,9 @@ class PlaylistDelegate(QStyledItemDelegate):
     def sizeHint(self, option, index):
         item_type = index.data(ROLE_ITEM_TYPE) or "file"
         if item_type == "separator":
-            # Lăsăm separatorul să folosească înălțimea mică setată de noi (ex: 18px)
-            size = index.data(Qt.ItemDataRole.SizeHintRole)
-            if size and size.isValid():
-                return size
-            return QSize(option.rect.width(), int(18 * self.zoom))
-            
+            hint = index.data(Qt.ItemDataRole.SizeHintRole)
+            height = hint.height() if hint and hint.isValid() else 18
+            return QSize(option.rect.width(), int(height * self.zoom))
         return QSize(option.rect.width(), self._row_height())
 
     # ── paint ──────────────────────────────────────────────────────

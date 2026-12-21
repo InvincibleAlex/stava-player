@@ -1,3 +1,4 @@
+from collections import OrderedDict
 from PyQt6.QtWidgets import QLabel, QGraphicsOpacityEffect, QWidget
 from PyQt6.QtCore import Qt, QPropertyAnimation, QParallelAnimationGroup, QEasingCurve, QRect, QTimer
 from PyQt6.QtGui import QPixmap
@@ -36,12 +37,25 @@ class BackgroundManager:
         self.bg_label.show()  # Ne asigurăm că e vizibil
         
         self._background_key = None
+        self._suspended = False
+        self._blur_cache = OrderedDict()
         self.anim_group = None
         self.transition_overlay = None
 
     def update_background(self):
         """ Debounced: Programează o actualizare de fundal după 50ms de liniște """
-        self._debounce_timer.start()
+        if not self._suspended:
+            self._debounce_timer.start()
+
+    def set_suspended(self, suspended):
+        self._suspended = suspended
+        if suspended:
+            self._debounce_timer.stop()
+            if self.anim_group:
+                self.anim_group.stop()
+                self._cleanup_overlay()
+        else:
+            self.update_background()
 
     def _do_update_background(self):
         """ Calculează și aplică gradientul de fundal pe Main Window cu tranziție """
@@ -67,13 +81,26 @@ class BackgroundManager:
             target_pixmap = self.playlist_context_pixmap
 
         size = self.main.size()
-        key = (target_pixmap.cacheKey(), size) if target_pixmap and not target_pixmap.isNull() else "#121212"
+        if not target_pixmap or target_pixmap.isNull():
+            if self._background_key != "#121212":
+                self._background_key = "#121212"
+                self._animate_transition(None)
+            return
+
+        # Doar raportul de aspect influențează rezoluția intermediară.
+        key = (target_pixmap.cacheKey(), BackgroundGenerator.process_width(size))
         if key == self._background_key:
             return
+        new_pixmap = self._blur_cache.get(key)
+        if new_pixmap is None:
+            new_pixmap = BackgroundGenerator.get_background_pixmap(target_pixmap, size)
+            if new_pixmap and not new_pixmap.isNull():
+                self._blur_cache[key] = new_pixmap
+                if len(self._blur_cache) > 4:
+                    self._blur_cache.popitem(last=False)
+        else:
+            self._blur_cache.move_to_end(key)
         self._background_key = key
-        new_pixmap = BackgroundGenerator.get_background_pixmap(target_pixmap, self.main.size())
-
-        # 4. Executăm tranziția
         self._animate_transition(new_pixmap)
 
     def _animate_transition(self, new_pixmap, fallback_color="#121212"):
@@ -169,3 +196,5 @@ class BackgroundManager:
             
         # Asigurăm că label-ul de fundal are mereu dimensiunea corectă
         self.bg_label.setGeometry(rect)
+        if self.main.last_used_theme == "Default":
+            self.update_background()

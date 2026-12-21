@@ -112,7 +112,7 @@ class RoundedArtLabel(QLabel):
     def _get_scaled_pixmap(self, dpr):
         phys_w = int(self.width() * dpr)
         phys_h = int(self.height() * dpr)
-        key = (id(self.image_data), phys_w, phys_h)
+        key = (self.image_data.cacheKey(), phys_w, phys_h, dpr)
         if self._scaled_pixmap_cache is not None and self._scaled_pixmap_key == key:
             return self._scaled_pixmap_cache
 

@@ -57,7 +57,7 @@ class IconHelper:
         if size:
             # 🔥 FIX: Randăm SVG-ul la rezoluție triplă pentru High DPI (Retina/4K)
             scale = 3.0
-            pix = QIcon(path).pixmap(int(size * scale), int(size * scale))
+            pix = QIcon(path).pixmap(QSize(int(size), int(size)), scale)
         else:
             pix = QPixmap(path)
             

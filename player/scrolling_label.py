@@ -5,6 +5,7 @@ from PyQt6.QtGui import QPainter, QPixmap, QColor, QLinearGradient
 class ScrollingLabel(QLabel):
     def __init__(self, text="", parent=None):
         super().__init__(text, parent)
+        self._suspended = False
         self._offset = 0
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._update_pos)
@@ -12,6 +13,13 @@ class ScrollingLabel(QLabel):
         self._wait_counter = 0
         self._text_width = 0
         self._is_scrolling = False
+
+    def set_suspended(self, suspended):
+        self._suspended = suspended
+        if suspended:
+            self._timer.stop()
+        elif self._is_scrolling:
+            self._timer.start()
 
     def setText(self, text):
         super().setText(text)
@@ -48,7 +56,8 @@ class ScrollingLabel(QLabel):
         if not self._is_scrolling:
             self._is_scrolling = True
             self._wait_counter = 50
-            self._timer.start()
+            if not self._suspended:
+                self._timer.start()
 
         dpr = self.devicePixelRatioF()
         phys_w = int(self.width() * dpr)

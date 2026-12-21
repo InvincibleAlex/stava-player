@@ -328,7 +328,7 @@ class PlayerTab(QWidget):
         # Folosim IconHelper și extragem pixmap-ul
         icon = IconHelper.get_colored_icon(self._get_icon(filename), color_hex, size=label.height())
         if not icon.isNull():
-            label.setPixmap(icon.pixmap(label.size()))
+            label.setPixmap(icon.pixmap(label.size(), label.devicePixelRatioF()))
 
     def _rgba(self, color_hex, alpha):
         color = QColor(color_hex)
@@ -562,25 +562,14 @@ class PlayerTab(QWidget):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        # Verificăm să nu intrăm peste NavBar (prin limitarea la înălțimea ferestrei)
-        if self.current_mode == "FULL" and self.artwork_container:
-            # Limităm lățimea maximă la înălțimea disponibilă (minus margini de aprox 80px)
-            # Deoarece este SquareFrame, limitarea lățimii va limita automat și înălțimea,
-            # prevenind overflow-ul vertical și suprapunerea cu elementele de jos.
-            max_h = int((self.height() - 80) * max(0.9, min(1.15, self.global_zoom)))
-            if max_h < 100: max_h = 100
-            self.artwork_container.setMaximumWidth(max_h)
-        
-        # 🔥 FIX: Limităm lățimea titlului pentru a forța scroll-ul
-        # Dacă nu limităm, "pastila" se va lăți la infinit.
         self.lbl_title.setMaximumWidth(int(self.width() * 0.8))
+        if self.current_mode == "FULL" and self.artwork_container:
+            self._update_artwork_width()
+            self._update_full_labels()
 
-        # Poziționăm manual copiii containerului de artwork
-        if hasattr(self, 'artwork_container'):
-            w = self.artwork_container.width()
-            h = self.artwork_container.height()
-
-        self._update_dynamic_sizes()
+    def _update_artwork_width(self):
+        scale = max(0.9, min(1.15, self.global_zoom))
+        self.artwork_container.setMaximumWidth(max(220, int((self.height() - 80) * scale)))
 
     def _update_dynamic_sizes(self):
         # --- ZOOM PENTRU BUTOANE ---
@@ -595,7 +584,7 @@ class PlayerTab(QWidget):
         if hasattr(self, 'artwork_container') and self.artwork_container:
             if self.current_mode == "FULL":
                 self.artwork_container.setMinimumWidth(max(140, int(220 * z)))
-                self.artwork_container.setMaximumWidth(max(220, int((self.height() - 80) * max(0.9, min(1.15, z)))))
+                self._update_artwork_width()
 
                 if hasattr(self, 'player_container') and self.player_container and self.player_container.layout():
                     full_layout = self.player_container.layout()
@@ -744,6 +733,18 @@ class PlayerTab(QWidget):
 
         if self.current_mode != "FULL": return
         
+        self._update_full_labels()
+
+        # Update Pills în Full Mode
+        for pill in self.button_pills:
+            pill.setFixedHeight(pill_h)
+            pill.setStyleSheet(themes.get_pill_style(self.current_pill_bg, pill_h // 2))
+            if pill.layout().count() > 0:
+                w = pill.layout().itemAt(0).widget()
+                if isinstance(w, MultiStateButton):
+                    w.resize_button(btn_size)
+
+    def _update_full_labels(self):
         w = self.width()
         # Definim intervalul de lățime pentru scalare (ex: 600px -> 1400px)
         factor = (w - 600) / 800
@@ -769,15 +770,6 @@ class PlayerTab(QWidget):
         self.artist_pill.setFixedHeight(ap_h)
         self.artist_pill.setStyleSheet(themes.get_pill_style(self.current_pill_bg, ap_h//2))
         
-        # Update Pills în Full Mode
-        for pill in self.button_pills:
-            pill.setFixedHeight(pill_h)
-            pill.setStyleSheet(themes.get_pill_style(self.current_pill_bg, pill_h // 2))
-            if pill.layout().count() > 0:
-                w = pill.layout().itemAt(0).widget()
-                if isinstance(w, MultiStateButton):
-                    w.resize_button(btn_size)
-
     def _create_pill_widget(self, btn):
         """ Helper pentru a crea containerul tip 'pastilă' standardizat """
         pill = QFrame()

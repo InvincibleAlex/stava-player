@@ -842,7 +842,7 @@ class PlaylistViewManager:
             item.setData(Qt.ItemDataRole.DisplayRole, "Queue is empty")
             item.setData(ROLE_ITEM_TYPE, "separator")
             item.setFlags(Qt.ItemFlag.NoItemFlags)
-            item.setSizeHint(QSize(100, int(28 * self.tab.global_zoom)))
+            item.setSizeHint(QSize(100, 28))
             self.file_list.addItem(item)
             return
 
@@ -937,7 +937,7 @@ class PlaylistViewManager:
         row_h = int(84 * self.tab.global_zoom)
         
         # Înălțime redusă (Textul stă sus, deci restul spațiului e paddingul spre piesa de jos)
-        sep_h = int(18 * self.tab.global_zoom) 
+        sep_h = 18  # Înălțime logică, scalată de delegate.
 
         def _add_sep(title):
             s = PlaylistModelItem()
