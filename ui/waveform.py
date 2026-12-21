@@ -1,3 +1,4 @@
+from collections import OrderedDict
 import sys
 import math
 from PyQt6.QtWidgets import QWidget
@@ -5,18 +6,19 @@ from PyQt6.QtCore import Qt, pyqtSignal, QRectF, QVariantAnimation, QAbstractAni
 from PyQt6.QtGui import QPainter, QBrush, QColor, QPen, QPixmap, QLinearGradient
 
 class WaveformWorker(QThread):
-    finished = pyqtSignal(list, float)
-
     def __init__(self, audio_engine, filepath):
         super().__init__()
         self.audio = audio_engine
         self.filepath = filepath
 
+        self.discard = False
+        self.result = ([], 0.0)
+
     def run(self):
-        # Rulează pe un thread separat, nu blochează UI-ul
-        if hasattr(self.audio, 'get_waveform_data'):
-            peaks, duration = self.audio.get_waveform_data(self.filepath)
-            self.finished.emit(peaks, duration)
+        self.result = self.audio.get_waveform_data(
+            self.filepath, cancelled=self.isInterruptionRequested
+        )
+
 
 class WaveformWidget(QWidget):
     # Emite secunda DOAR când utilizatorul a terminat de mutat (Release) sau la Scroll
@@ -46,10 +48,11 @@ class WaveformWidget(QWidget):
         # Păstrăm datele audio detaliate dar afișăm o versiune „comprimată”.
         self.time_per_peak = 0.0
         
-        # --- CACHE GRAFIC (NOU) ---
-        self.chunks_played = [] # Lista de QPixmap (Albastru/Primary)
-        self.chunks_future = [] # Lista de QPixmap (Gri/Secondary)
-        self.chunk_width = 2000 # Lățimea unei bucăți pre-randate
+        self.chunk_width = 2000
+        self._chunks = OrderedDict()
+        self._cache_limit = 32 * 1024 * 1024
+        self._cache_dpr = None
+        self._pending_path = None
 
         # Buffer-ul de cadru și masca de fade se refolosesc intre cadre - se
         # realoca doar cand se schimba dimensiunea, nu la fiecare paintEvent.
@@ -173,23 +176,15 @@ class WaveformWidget(QWidget):
         if needs_update: self.update()
 
     def set_zoom_factor(self, factor):
-        # NOTA: s-a incercat sarirea peste render_chunks() cand zoom-ul nu se
-        # schimba (castig masurat: pauza maxima intre cadre 161ms -> 32ms), dar
-        # asta declanseaza desenari imbricate ("A paint device can only be painted
-        # by one painter at a time") si, dupa ~50 de tranzitii, access violation.
-        # Masurat: cu protectia -> 63 conflicte, fara ea -> 0. Cauza exacta a
-        # dependentei nu e inca lamurita, deci pastram apelul neconditionat.
+        previous = (self.bar_width, self.bar_gap)
         self.zoom_factor = max(0.6, float(factor))
         self.bar_width = max(3, int(self.base_bar_width * self.zoom_factor))
         self.bar_gap = max(2, int(self.base_bar_gap * self.zoom_factor))
-        self.render_chunks()
+        if previous != (self.bar_width, self.bar_gap):
+            self._chunks.clear()
         self.update()
 
     def set_theme_colors(self, theme_colors):
-        # Randarea chunk-urilor (render_chunks) e costisitoare - o facem doar
-        # daca s-au schimbat culorile care chiar apar in desen. Altfel se
-        # refacea tot cache-ul de imagini de fiecare data cand Player-ul
-        # trecea Full<->Mini, chiar daca tema era aceeasi (~50ms irosite).
         old_primary = self.colors.get("PRIMARY")
         old_secondary = self.colors.get("SECONDARY")
         self.colors.update(theme_colors)
@@ -198,7 +193,7 @@ class WaveformWidget(QWidget):
             or old_secondary != self.colors.get("SECONDARY")
         )
         if colors_changed:
-            self.render_chunks()
+            self._chunks.clear()
         self.update()
 
     def update_fade(self, val):
@@ -217,83 +212,57 @@ class WaveformWidget(QWidget):
         self.seek_request.emit(new_pos)
         self.update()
 
+    def cancel_loading(self):
+        self._pending_path = None
+        if self.worker:
+            self.worker.discard = True
+            self.worker.requestInterruption()
+
     def load_song_async(self, filepath):
-        """ Încarcă waveform-ul pe un thread separat pentru a nu bloca UI-ul """
-        # 1. Reset la starea "Loading" — rămâne invizibil până la fade-in
+        self.cancel_loading()
         self.peaks = []
-        self.duration = 0
-        self.current_pos = 0
-        self.chunks_played = []
-        self.chunks_future = []
+        self.duration = self.current_pos = self.time_per_peak = 0.0
+        self._chunks.clear()
         self.opacity_factor = 0.0
         self.update()
+        if self.worker:
+            self._pending_path = filepath
+        else:
+            self._start_worker(filepath)
 
-        # 2. Oprim worker-ul vechi graceful dacă există
-        if self.worker and self.worker.isRunning():
-            self.worker.requestInterruption()
-            self.worker.wait(2000)  # Așteptăm max 2s
-            if self.worker.isRunning():
-                self.worker.terminate()
-                self.worker.wait()
-
-        # 3. Pornim noul worker
+    def _start_worker(self, filepath):
         self.worker = WaveformWorker(self.bass, filepath)
-        self.worker.finished.connect(self.on_worker_finished)
+        self.worker.finished.connect(self._worker_finished, Qt.ConnectionType.QueuedConnection)
         self.worker.start()
 
-    def on_worker_finished(self, peaks, duration):
-        self.load_data(peaks, duration)
+    def _worker_finished(self):
+        worker = self.worker
+        self.worker = None
+        worker.deleteLater()
+        if self._pending_path is not None:
+            path = self._pending_path
+            self._pending_path = None
+            self._start_worker(path)
+        elif not worker.discard:
+            self.load_data(*worker.result)
 
-    def load_song(self, filepath):
-        self.peaks = []
-        self.duration = 0
-        self.current_pos = 0
-        self.chunks_played = []
-        self.chunks_future = []
-        self.update()
-        try:
-            if hasattr(self.bass, 'get_waveform_data'):
-                data, dur = self.bass.get_waveform_data(filepath)
-                if data:
-                    self.duration = float(dur)
-                    self.peaks = list(data)
-                    if self.duration > 0 and len(self.peaks) > 1:
-                        self.time_per_peak = self.duration / float(len(self.peaks) - 1)
-                    else:
-                        self.time_per_peak = 0.0
-        except Exception as e:
-            print(f"Waveform Error: {e}")
-            
-        # Generăm imaginile o singură dată la încărcare
-        if self.peaks:
-            self.render_chunks()
-            self.update()
-            
-    def load_data(self, peaks, duration):
-        """ Încarcă date pre-calculate (din DB) - INSTANT """
-        # Oprim worker-ul dacă rulează (caz rar de race condition)
-        if self.worker and self.worker.isRunning():
-            self.worker.terminate()
+    def shutdown(self):
+        self.cancel_loading()
+        if self.worker:
             self.worker.wait()
 
+    def load_song(self, filepath):
+        self.load_data(*self.bass.get_waveform_data(filepath))
+
+    def load_data(self, peaks, duration):
+        self.cancel_loading()
         self.peaks = peaks
         self.duration = duration
         self.current_pos = 0
-        self.chunks_played = []
-        self.chunks_future = []
-        
-        # 🔥 FIX: Defer rendering to main thread to avoid QPainter conflicts
-        if self.peaks:
-            # Use QTimer to ensure rendering happens on main thread
-            from PyQt6.QtCore import QTimer
-            QTimer.singleShot(0, self.render_chunks)
-            QTimer.singleShot(5, self.update)
-        if self.duration > 0 and len(self.peaks) > 1:
-            self.time_per_peak = self.duration / float(len(self.peaks) - 1)
-            
-        self.render_chunks()
+        self._chunks.clear()
+        self.time_per_peak = duration / (len(peaks) - 1) if len(peaks) > 1 else 0.0
         self.update()
-        
+
         # Start Fade In (Efect vizual plăcut)
         if self.fade_anim.state() == QAbstractAnimation.State.Running:
             self.fade_anim.stop()
@@ -310,75 +279,52 @@ class WaveformWidget(QWidget):
         self.fade_anim.setEndValue(1.0)
         self.fade_anim.start()
 
-    def render_chunks(self):
-        """ Pre-randează waveform-ul în imagini statice (Chunks) """
-        self.chunks_played = []
-        self.chunks_future = []
-        
-        if not self.peaks: return
+    def _chunk(self, index, played, dpr):
+        # Toate imaginile din cache au aceleasi dimensiuni fizice.
+        if dpr != self._cache_dpr:
+            self._chunks.clear()
+            self._cache_dpr = dpr
+        key = (index, played)
+        if key in self._chunks:
+            self._chunks.move_to_end(key)
+            return self._chunks[key]
 
-        # --- COMPRESSION LOGIC ---
-        # Grupăm 'self.stride' puncte într-o singură bară vizuală (Max value)
-        display_peaks = []
-        for i in range(0, len(self.peaks), self.stride):
-            chunk = self.peaks[i:i+self.stride]
-            if chunk:
-                display_peaks.append(max(chunk))
+        h = 160
+        width, height = int(self.chunk_width * dpr), int(h * dpr)
+        capacity = max(1, self._cache_limit // (width * height * 4))
+        while len(self._chunks) >= capacity:
+            self._chunks.popitem(last=False)
 
+        pixmap = QPixmap(width, height)
+        pixmap.setDevicePixelRatio(dpr)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        color = QColor(self.colors["PRIMARY" if played else "SECONDARY"])
+        color.setAlpha(230 if played else 150)
         step_px = self.bar_width + self.bar_gap
-        total_width = len(display_peaks) * step_px
-        num_chunks = math.ceil(total_width / self.chunk_width)
-        
-        # Culori
-        c_prim = QColor(self.colors.get("PRIMARY", "#00AAFF"))
-        c_prim.setAlpha(230)
-        c_sec = QColor(self.colors.get("SECONDARY", "#333333"))
-        c_sec.setAlpha(150)
-        
-        # Înălțimea fixă a cache-ului, scalată pentru DPI
-        dpr = self.devicePixelRatioF()
-        cache_h = int(160 * dpr)
-        phys_chunk_width = int(self.chunk_width * dpr)
-
-        for i in range(num_chunks):
-            # 1. Creăm Pixmap-uri transparente la rezoluție fizică
-            pm_played = QPixmap(phys_chunk_width, cache_h)
-            pm_played.fill(Qt.GlobalColor.transparent)
-            pm_played.setDevicePixelRatio(dpr)
-            
-            pm_future = QPixmap(phys_chunk_width, cache_h)
-            pm_future.fill(Qt.GlobalColor.transparent)
-            pm_future.setDevicePixelRatio(dpr)
-            
-            # 2. Desenăm barele (coordonatele sunt logice, QPainter scalează automat)
-            self._draw_chunk(pm_played, i, step_px, c_prim, 160, display_peaks)
-            self._draw_chunk(pm_future, i, step_px, c_sec, 160, display_peaks)
-            
-            self.chunks_played.append(pm_played)
-            self.chunks_future.append(pm_future)
-
-    def _draw_chunk(self, pixmap, chunk_index, step_px, color, h, peaks_data):
         painter = QPainter(pixmap)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setBrush(QBrush(color))
         painter.setPen(Qt.PenStyle.NoPen)
 
-        start_idx = int((chunk_index * self.chunk_width) / step_px)
+        start_idx = int((index * self.chunk_width) / step_px)
         # Desenăm un pic peste margine pentru a nu tăia barele la îmbinare
-        end_idx = int(((chunk_index + 1) * self.chunk_width) / step_px) + 1
-        end_idx = min(end_idx, len(peaks_data))
+        end_idx = int(((index + 1) * self.chunk_width) / step_px) + 1
+        end_idx = min(end_idx, math.ceil(len(self.peaks) / self.stride))
 
         for j in range(start_idx, end_idx):
-            peak = peaks_data[j]
+            start = j * self.stride
+            peak = max(self.peaks[start:start + self.stride])
             norm = max(0.0, min(1.0, float(peak) if peak > 0 else -peak))
             bar_h = max(4.0, norm * h)
             
-            x = (j * step_px) - (chunk_index * self.chunk_width)
+            x = (j * step_px) - (index * self.chunk_width)
             y = (h - bar_h) / 2.0
             
             painter.drawRoundedRect(QRectF(x, y, self.bar_width, bar_h), self.bar_width/2, self.bar_width/2)
         
         painter.end()
+        self._chunks[key] = pixmap
+        return pixmap
 
     def set_position(self, pos_seconds):
         # Cât timp facem DRAG sau SCROLL, ignorăm update-urile de la timer-ul melodiei.
@@ -532,7 +478,7 @@ class WaveformWidget(QWidget):
         dpr = self.devicePixelRatioF()
         phys_w = max(1, int(w * dpr))
         phys_h = max(1, int(h * dpr))
-        buffer_key = (phys_w, phys_h)
+        buffer_key = (phys_w, phys_h, dpr)
         # Buffer-ul e persistent, dar paintEvent poate fi reintrat: cand widget-ul
         # are un efect grafic, Qt il randeaza inca o data intr-un pixmap de efect,
         # din interiorul desenarii curente. Doua desenari pe ACELASI pixmap dau
@@ -550,19 +496,11 @@ class WaveformWidget(QWidget):
             wave_pix = self._frame_buffer
         wave_pix.fill(Qt.GlobalColor.transparent)
 
+        previous_painting = self._painting_frame
         self._painting_frame = True
         p = QPainter(wave_pix) # Painter-ul temporar
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-
-        c_prim = QColor(self.colors.get("PRIMARY", "#00AAFF"))
-        c_sec = QColor(self.colors.get("SECONDARY", "#333333"))
-        
-        color_played = QColor(c_prim)
-        color_played.setAlpha(230)
-        
-        color_future = QColor(c_sec)
-        color_future.setAlpha(150) 
 
         # 2. Idle State
         if not self.peaks:
@@ -574,7 +512,7 @@ class WaveformWidget(QWidget):
             self._draw_visualizer(p, w, h)
         # 4. Desenare Waveform (Center-Lock, imagine liniară care se translatează)
         # Dacă nu avem durată/mapare validă, nu desenăm nimic
-        elif self.duration > 0 and self.time_per_peak > 0 and self.chunks_played:
+        elif self.duration > 0 and self.time_per_peak > 0:
             # Pasul între bare în pixeli este fix (bar_width + gap) – ca la o imagine discretă.
             step_px = self.bar_width + self.bar_gap
 
@@ -590,7 +528,9 @@ class WaveformWidget(QWidget):
             visible_end = scroll_offset + (w / 2)
             
             first_chunk = max(0, int(visible_start / self.chunk_width))
-            last_chunk = min(len(self.chunks_played), int(visible_end / self.chunk_width) + 1)
+            bars = math.ceil(len(self.peaks) / self.stride)
+            chunk_count = math.ceil(bars * step_px / self.chunk_width)
+            last_chunk = min(chunk_count, int(visible_end / self.chunk_width) + 1)
             
             scale_y = min(1.0, (h * 0.8) / 160.0)
             target_h = 160.0 * scale_y
@@ -599,16 +539,16 @@ class WaveformWidget(QWidget):
             for i in range(first_chunk, last_chunk):
                 chunk_x = draw_start_x + (i * self.chunk_width)
                 
-                # Desenăm pe buffer 'p' (chunks sunt deja la rezoluție fizică, drawPixmap le scalează corect)
-                p.setClipRect(0, 0, int(center_x), int(h))
-                p.drawPixmap(QRectF(chunk_x, y_offset, self.chunk_width, target_h),
-                             self.chunks_played[i],
-                             QRectF(self.chunks_played[i].rect()))
-                
-                p.setClipRect(int(center_x), 0, int(w - center_x), int(h))
-                p.drawPixmap(QRectF(chunk_x, y_offset, self.chunk_width, target_h),
-                             self.chunks_future[i],
-                             QRectF(self.chunks_future[i].rect()))
+                target = QRectF(chunk_x, y_offset, self.chunk_width, target_h)
+                split = int(center_x)
+                if chunk_x < split:
+                    played = self._chunk(i, True, dpr)
+                    p.setClipRect(0, 0, split, h)
+                    p.drawPixmap(target, played, QRectF(played.rect()))
+                if chunk_x + self.chunk_width > split:
+                    future = self._chunk(i, False, dpr)
+                    p.setClipRect(split, 0, int(w - center_x), h)
+                    p.drawPixmap(target, future, QRectF(future.rect()))
 
             p.setClipping(False)
 
@@ -635,7 +575,7 @@ class WaveformWidget(QWidget):
         # dimensiunea sau zoom-ul, nu la fiecare cadru.
         fade_w = max(20, int(40 * self.zoom_factor)) # Distanță scurtă de fade
         if w > 0:
-            mask_key = (phys_w, phys_h, fade_w)
+            mask_key = (phys_w, phys_h, fade_w, dpr)
             if self._fade_mask is None or self._fade_mask_key != mask_key:
                 self._fade_mask = self._build_fade_mask(w, h, dpr, fade_w)
                 self._fade_mask_key = mask_key
@@ -644,7 +584,7 @@ class WaveformWidget(QWidget):
             p.drawPixmap(0, 0, self._fade_mask)
 
         p.end() # Terminăm desenarea pe buffer
-        self._painting_frame = False
+        self._painting_frame = previous_painting
 
         # 5. Desenăm Buffer-ul pe Widget
         painter.drawPixmap(0, 0, wave_pix)

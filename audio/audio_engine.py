@@ -2,7 +2,7 @@ import os
 import sys
 import ctypes
 import math
-import struct
+from array import array
 
 # --- PERMITE RULAREA DIRECTĂ A SCRIPTULUI PENTRU DEBUG ---
 current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -126,10 +126,10 @@ class AudioEngine:
         return (str(path) + "\0").encode('utf-16le')
 
     # --- WAVEFORM DATA GENERATOR (NOU) ---
-    def get_waveform_data(self, filepath):
+    def get_waveform_data(self, filepath, cancelled=None):
         """
         Creează un stream de decodare și extrage punctele de amplitudine.
-        Returnează: (lista_peaks, durata_secunde)
+        Returnează: (peaks, durata_secunde)
         """
         filepath = self._canonical_path(filepath)
         if not os.path.exists(filepath):
@@ -188,13 +188,13 @@ class AudioEngine:
         if chunk_size_bytes == 0:
             chunk_size_bytes = sample_frame_size * 256 if sample_frame_size > 0 else 1024
         
-        peaks = []
+        peaks = array("f")
         
         # Buffer pentru citire
         num_floats_in_chunk = chunk_size_bytes // 4
         data_buffer = (ctypes.c_float * num_floats_in_chunk)()
 
-        while True:
+        while cancelled is None or not cancelled():
             try:
                 read_bytes = self.bass.BASS_ChannelGetData(decode_stream, data_buffer, chunk_size_bytes | BASS_DATA_FLOAT)
                 
@@ -235,17 +235,16 @@ class AudioEngine:
         # Împachetăm lista de float-uri în bytes
         # 'f' = float (4 bytes)
         try:
-            return struct.pack(f'{len(peaks)}f', *peaks)
+            return peaks.tobytes()
         except Exception as e:
             print(f"Waveform Pack Error: {e}")
             return None
 
     @staticmethod
     def unpack_waveform_bytes(blob):
-        """ Convertește bytes din DB înapoi în listă de float-uri """
+        """ Convertește bytes din DB înapoi în vector compact de float-uri """
         if not blob: return []
-        count = len(blob) // 4
-        return list(struct.unpack(f'{count}f', blob))
+        return array("f", blob)
 
     # --- PLAYBACK ---
     def _create_stream(self, filepath):

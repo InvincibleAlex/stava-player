@@ -804,6 +804,7 @@ class MainApp(QMainWindow):
         if hasattr(self, 'os_integration'):
             self.os_integration.shutdown()
 
+        self.ui_player.waveform.shutdown()
         self.audio.free()
         event.accept()
 
@@ -839,4 +840,8 @@ if __name__ == "__main__":
         
     window = MainApp()
     window.show()
-    sys.exit(app.exec())
+    exit_code = app.exec()
+    # Distrugem widgeturile si pixmap-urile cat timp QApplication exista.
+    from PyQt6 import sip
+    sip.delete(window)
+    sys.exit(exit_code)
