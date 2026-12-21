@@ -21,9 +21,40 @@ from audio.bass_wrapper import (BassLoader, BASS_CHANNELINFO, BASS_BFX_PEAKEQ,
                           BASS_STREAM_DECODE, BASS_SAMPLE_FLOAT, BASS_DATA_FLOAT, BASS_DATA_FFT256,
                           BASS_UNICODE)
 
-class AudioEngine:
+from PyQt6.QtCore import QObject, QThread, Qt, pyqtSignal
+
+BASS_POS_END = 0x10
+BASS_SYNC_END = 2
+SYNC_PROC = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)(
+    None, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p
+)
+
+
+class StreamPreloader(QThread):
+    def __init__(self, engine, path):
+        super().__init__()
+        self.engine = engine
+        self.path = path
+        self.tempo = engine.tempo_factor != 1.0
+        self.handle = 0
+
+    def run(self):
+        self.handle = self.engine._create_stream(self.path, self.tempo)
+
+
+class AudioEngine(QObject):
+    end_reached = pyqtSignal()
+
+
     def __init__(self):
+        super().__init__()
         self.stream = 0
+        self._sync = 0
+        self._end_callback = SYNC_PROC(self._notify_end)
+        self._preloader = None
+        self._wanted = []
+        self._fft = (ctypes.c_float * 128)()
+        self._decode_for_out = {}
         self.stream_cache = {} # {filepath: stream_handle} - Cache pentru Next/Prev
         self._cached_length = 0.0 # 🔥 OPTIMIZARE: Cache durata curentă (nu se schimbă în timpul redării)
         self.play_window_start = 0.0
@@ -78,7 +109,21 @@ class AudioEngine:
             print(f"BASS version loaded: 0x{version:08X}")
         except:
             pass
+        self.bass.BASS_ChannelSetSync.argtypes = [
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint64, SYNC_PROC, ctypes.c_void_p
+        ]
+        self.bass.BASS_ChannelSetSync.restype = ctypes.c_uint32
         self._find_vst_plugin()
+
+    def _notify_end(self, sync, channel, data, user):
+        # Callback BASS: doar trezim controllerul pe firul Qt.
+        if sync == self._sync and channel == self.stream:
+            self.end_reached.emit()
+
+    def _remove_sync(self):
+        if self._sync:
+            self.bass.BASS_ChannelRemoveSync(self.stream, self._sync)
+            self._sync = 0
 
     def _find_vst_plugin(self):
         """Caută plugin-uri VST disponibile (Wider și dearVR) o singură dată la inițializare."""
@@ -247,7 +292,7 @@ class AudioEngine:
         return array("f", blob)
 
     # --- PLAYBACK ---
-    def _create_stream(self, filepath):
+    def _create_stream(self, filepath, use_tempo=None):
         """ Helper intern pentru crearea unui stream nou """
         filepath = self._canonical_path(filepath)
         if not os.path.exists(filepath):
@@ -257,80 +302,22 @@ class AudioEngine:
         # BASS_UNICODE funcționează cu UTF-16LE pentru căile trimise către BASS.
         file_bytes = self._to_bass_unicode_filename(filepath)
 
-        # Flag-uri de bază, fără PRESCAN pentru WAV-uri pentru o mai bună compatibilitate
-        base_flags = BASS_STREAM_DECODE | BASS_UNICODE
-        if not filepath.lower().endswith('.wav'):
-            base_flags |= 131072 # BASS_STREAM_PRESCAN
-
-        def _build_stream(decode_flags, tempo_flags, request_tempo=False):
-            decode_handle = self.bass.BASS_StreamCreateFile(False, file_bytes, 0, 0, decode_flags)
-            if not decode_handle:
-                return 0
-            try:
-                info_dec = BASS_CHANNELINFO()
-                self.bass.BASS_ChannelGetInfo(decode_handle, ctypes.byref(info_dec))
-                print(f"DEBUG: decode_stream handle={decode_handle}, chans={info_dec.chans}, freq={info_dec.freq}, flags={info_dec.flags}")
-            except Exception:
-                pass
-
-            # If tempo processing is requested, wrap decode in a tempo handle.
-            if request_tempo:
-                out_handle = self.bass_fx.BASS_FX_TempoCreate(decode_handle, tempo_flags)
-                if not out_handle:
-                    try:
-                        self.bass.BASS_StreamFree(decode_handle)
-                    except:
-                        pass
-                    return 0
-            else:
-                # Use the decode_handle as the playback handle by creating a normal stream.
-                # Create a playback stream directly from file (no tempo wrapper).
-                try:
-                    play_flags = BASS_SAMPLE_FLOAT | BASS_UNICODE
-                    out_handle = self.bass.BASS_StreamCreateFile(False, file_bytes, 0, 0, play_flags)
-                    if not out_handle:
-                        # Fall back to using the decode handle if creating playback stream failed
-                        out_handle = decode_handle
-                except Exception:
-                    out_handle = decode_handle
-            try:
-                info = BASS_CHANNELINFO()
-                # Verificăm informațiile canalului pe handle-ul final
-                self.bass.BASS_ChannelGetInfo(out_handle, ctypes.byref(info))
-                print(f"DEBUG: Created stream handle={out_handle}, chans={info.chans}, freq={info.freq}, flags={info.flags}")
-            except Exception:
-                pass
-            # Keep mapping from tempo/out handle -> decode handle for diagnostics
-            try:
-                if not hasattr(self, '_decode_for_out'):
-                    self._decode_for_out = {}
-                # Only map when we actually created a tempo wrapper
-                if request_tempo and decode_handle != out_handle:
-                    self._decode_for_out[out_handle] = decode_handle
-            except:
-                pass
-            return out_handle
-
-        # Decide whether we need tempo processing based on current tempo factor
-        use_tempo = bool(getattr(self, 'tempo_factor', 1.0) != 1.0)
-        tempo_flags = BASS_FX_FREESOURCE
-        out_handle = _build_stream(base_flags, tempo_flags, request_tempo=use_tempo)
-        if out_handle:
-            return out_handle
-
-        fallback_decode_flags = BASS_STREAM_DECODE | BASS_UNICODE # Fallback fără PRESCAN
-        fallback_tempo_flags = BASS_FX_FREESOURCE
-        out_handle = _build_stream(fallback_decode_flags, fallback_tempo_flags)
-        if out_handle:
-            print(f"DEBUG: Stream fallback used for {os.path.basename(filepath)}")
-            return out_handle
-
-        try:
-            err = self.bass.BASS_ErrorGetCode()
-            print(f"FAILED to create stream: {os.path.basename(filepath)} (BASS err={err})")
-        except:
-            print(f"FAILED to create stream: {os.path.basename(filepath)}")
-        return 0
+        if use_tempo is None:
+            use_tempo = self.tempo_factor != 1.0
+        if use_tempo:
+            flags = BASS_STREAM_DECODE | BASS_UNICODE
+            if not filepath.lower().endswith(".wav"):
+                flags |= 131072  # BASS_STREAM_PRESCAN
+            source = self.bass.BASS_StreamCreateFile(False, file_bytes, 0, 0, flags)
+            if source:
+                handle = self.bass_fx.BASS_FX_TempoCreate(source, BASS_FX_FREESOURCE)
+                if handle:
+                    self._decode_for_out[handle] = source
+                    return handle
+                self.bass.BASS_StreamFree(source)
+        return self.bass.BASS_StreamCreateFile(
+            False, file_bytes, 0, 0, BASS_SAMPLE_FLOAT | BASS_UNICODE
+        )
 
     def _get_window_length(self):
         total = self._cached_length
@@ -343,32 +330,42 @@ class AudioEngine:
         Păstrează în memorie doar stream-urile din keep_paths. 
         Încarcă ce lipsește, șterge ce e în plus.
         """
-        # 1. Ștergem stream-urile vechi (care nu mai sunt necesare)
-        resolved_keep_paths = set()
-        for path in keep_paths:
-            if not path:
-                continue
-            resolved_keep_paths.add(self._canonical_path(path))
+        self._wanted = list(dict.fromkeys(self._canonical_path(p) for p in keep_paths if p))
+        for path, handle in list(self.stream_cache.items()):
+            if path not in self._wanted and handle != self.stream:
+                self._invalidate_stream_handle(handle)
+        self._preload_next()
 
-        current_cached = list(self.stream_cache.keys())
-        for path in current_cached:
-            if path not in resolved_keep_paths:
-                handle = self.stream_cache[path]
-                # Safety: Nu ștergem stream-ul care cântă acum (chiar dacă logica zice altceva)
-                if handle != self.stream:
-                    self.bass.BASS_StreamFree(handle)
-                    del self.stream_cache[path]
+    def _preload_next(self):
+        if self._preloader:
+            return
+        for path in self._wanted:
+            if path not in self.stream_cache:
+                self._preloader = StreamPreloader(self, path)
+                self._preloader.finished.connect(self._accept_preload, Qt.ConnectionType.QueuedConnection)
+                self._preloader.start()
+                return
 
-        # 2. Încărcăm stream-urile noi (Preload)
-        for path in resolved_keep_paths:
-            if path and path not in self.stream_cache:
-                handle = self._create_stream(path)
-                if handle:
-                    self.stream_cache[path] = handle
+    def _accept_preload(self):
+        job = self._preloader
+        if not job:
+            return
+        self._preloader = None
+        job.deleteLater()
+        if job.tempo == (self.tempo_factor != 1.0) and job.path in self._wanted:
+            if not job.handle:
+                self._wanted.remove(job.path)
+            elif job.path not in self.stream_cache:
+                self.stream_cache[job.path] = job.handle
+                job.handle = 0
+        if job.handle:
+            self._invalidate_stream_handle(job.handle)
+        self._preload_next()
 
     def _invalidate_stream_handle(self, handle):
         if not handle:
             return
+        self._decode_for_out.pop(handle, None)
         cache_keys = [path for path, cached_handle in self.stream_cache.items() if cached_handle == handle]
         for path in cache_keys:
             try:
@@ -392,6 +389,9 @@ class AudioEngine:
         )
 
     def load_and_play(self, filepath, play_now=True):
+        self._wanted.clear()
+        self._remove_sync()
+        self._track = filepath
         source_path, start_sec, end_sec = PlaylistScanner.get_playback_target(filepath)
         source_path = self._canonical_path(source_path)
         
@@ -406,10 +406,16 @@ class AudioEngine:
                 self._invalidate_stream_handle(current_handle)
                 self.stream = 0
             
+        # Limităm și vârful de memorie la apăsări rapide pe Next.
+        if source_path not in self.stream_cache and len(self.stream_cache) >= 3:
+            oldest = next(h for h in self.stream_cache.values() if h != self.stream)
+            self._invalidate_stream_handle(oldest)
+
         # 2. Verificăm Cache-ul
         if source_path in self.stream_cache:
             self.stream = self.stream_cache[source_path]
             # Resetăm poziția la 0 (în caz că a mai fost cântată)
+            self.bass.BASS_ChannelSetPosition(self.stream, 0, BASS_POS_END)
             self.bass.BASS_ChannelSetPosition(self.stream, 0, 0)
         else:
             self.stream = self._create_stream(source_path)
@@ -449,45 +455,36 @@ class AudioEngine:
                 start_bytes = self.bass.BASS_ChannelSeconds2Bytes(self.stream, ctypes.c_double(self.play_window_start))
                 self.bass.BASS_ChannelSetPosition(self.stream, start_bytes, 0)
             
+            end_bytes = 0
+            if self.play_window_end is not None:
+                end_bytes = self.bass.BASS_ChannelSeconds2Bytes(self.stream, self.play_window_end)
+            self._native_end = self.bass.BASS_ChannelSetPosition(self.stream, end_bytes, BASS_POS_END)
+            self._sync = self.bass.BASS_ChannelSetSync(
+                self.stream, BASS_SYNC_END, 0, self._end_callback, None
+            )
             self.apply_preamp_volume()
             self.bass.BASS_ChannelSetAttribute(self.stream, BASS_ATTRIB_PAN, self.balance_pan)
             if self.master_dsp_enabled:
                 self.init_effects()
             self._maybe_open_debug_vst_ui()
-            if play_now:
-                self.bass.BASS_ChannelStart(self.stream)
-            print(f"OK: Playing {os.path.basename(source_path)}")
-            return True
+            return not play_now or bool(self.bass.BASS_ChannelStart(self.stream))
         return False
 
+    def state(self):
+        return self.bass.BASS_ChannelIsActive(self.stream) if self.stream else 0
+
     def toggle_play(self):
-        if not self.stream: return False
-        state = self.bass.BASS_ChannelIsActive(self.stream)
-        if state == 1: # Playing
+        if not self.stream:
+            return False
+        state = self.state()
+        if state in (1, 2):
             self.bass.BASS_ChannelPause(self.stream)
-            return False 
-        elif state == 3: # Paused
-            self.bass.BASS_ChannelStart(self.stream)
-            return True 
-        elif state == 0: # Stopped
-            # Verificăm dacă suntem la final pentru a decide comportamentul
-            pos_bytes = self.bass.BASS_ChannelGetPosition(self.stream, 0)
-            pos_sec = self.bass.BASS_ChannelBytes2Seconds(self.stream, pos_bytes)
-            at_end = pos_sec >= max(0.0, self._cached_length - 0.01)
-            
-            if at_end:
-                # Dacă e la final -> Restart de la început
-                if self.play_window_start > 0:
-                    start_bytes = self.bass.BASS_ChannelSeconds2Bytes(self.stream, ctypes.c_double(self.play_window_start))
-                    self.bass.BASS_ChannelSetPosition(self.stream, start_bytes, 0)
-                    self.bass.BASS_ChannelStart(self.stream)
-                else:
-                    self.bass.BASS_ChannelPlay(self.stream, True)
-            else:
-                # Dacă nu e la final (ex: seek înapoi) -> Continuă
-                self.bass.BASS_ChannelStart(self.stream)
-            return True
-        return False
+            return self.is_playing()
+        if state == 0:
+            pos, total = self.get_position_info()
+            if total and pos >= total - 0.001:
+                self.seek(0)
+        return bool(self.bass.BASS_ChannelStart(self.stream))
 
     def seek(self, seconds):
         if self.stream:
@@ -505,7 +502,7 @@ class AudioEngine:
             pos_bytes = self.bass.BASS_ChannelGetPosition(self.stream, 0)
             current = self.bass.BASS_ChannelBytes2Seconds(self.stream, pos_bytes)
 
-            if self.play_window_end is not None and current >= self.play_window_end:
+            if not self._native_end and self.play_window_end is not None and current >= self.play_window_end and self.is_playing():
                 end_bytes = self.bass.BASS_ChannelSeconds2Bytes(self.stream, ctypes.c_double(self.play_window_end))
                 self.bass.BASS_ChannelSetPosition(self.stream, end_bytes, 0)
                 self.bass.BASS_ChannelStop(self.stream)
@@ -531,11 +528,11 @@ class AudioEngine:
     def get_fft(self):
         """ Returnează spectrele de frecvență în timp real (128 de float-uri) """
         if not self.stream: return None
-        buffer = (ctypes.c_float * 128)()
+        buffer = self._fft
         res = self.bass.BASS_ChannelGetData(self.stream, buffer, BASS_DATA_FFT256)
         if res == 0xFFFFFFFF: # BASS_ERROR
             return None
-        return list(buffer)
+        return buffer
 
     def is_playing(self):
         if not self.stream: return False
@@ -1115,7 +1112,14 @@ class AudioEngine:
             was_playing = self.bass.BASS_ChannelIsActive(self.stream) == 1
             if source_path:
                 # Reload and play with new stream type
-                self.load_and_play(source_path, play_now=False)
+                self._remove_sync()
+                for handle in list(self.stream_cache.values()):
+                    if handle != self.stream:
+                        self._invalidate_stream_handle(handle)
+                self._remove_master_fx_handles()
+                self._invalidate_stream_handle(self.stream)
+                self.stream = 0
+                self.load_and_play(self._track, play_now=False)
                 # Seek back to previous position
                 try:
                     target_bytes = self.bass.BASS_ChannelSeconds2Bytes(self.stream, ctypes.c_double(max(0.0, pos_sec)))
@@ -1288,6 +1292,11 @@ class AudioEngine:
             self._log_wider_inactive_once("wider_vst_unavailable")
 
     def free(self):
+        self._remove_sync()
+        self._wanted.clear()
+        if self._preloader:
+            self._preloader.wait()
+            self._accept_preload()
         # Curățăm tot cache-ul la ieșire
         for handle in self.stream_cache.values():
             self.bass.BASS_StreamFree(handle)

@@ -142,6 +142,7 @@ class DiscordPresenceManager(QObject):
         self._enqueue_command("clear")
 
     def shutdown(self):
+        self._artwork_lookup_generation += 1
         self._enqueue_command("shutdown")
         # Give the worker a short window to actually clear/close the Discord
         # connection before the app exits, but never block shutdown forever.
@@ -235,7 +236,8 @@ class DiscordPresenceManager(QObject):
 
         def worker():
             resolved = self._artwork_lookup.resolve(title=title, artist=artist, album=album) or ""
-            self.artwork_resolved.emit(generation, resolved)
+            if generation == self._artwork_lookup_generation:
+                self.artwork_resolved.emit(generation, resolved)
 
         thread = threading.Thread(target=worker, name="DiscordArtworkLookup", daemon=True)
         thread.start()

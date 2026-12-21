@@ -237,7 +237,7 @@ if HAS_DBUS:
         @pyqtSlot()
         def Previous(self): self.parent().prev_triggered.emit()
         @pyqtSlot()
-        def Stop(self): self.parent().pause_triggered.emit()
+        def Stop(self): self.parent().stop_triggered.emit()
         @pyqtSlot()
         def Quit(self): sys.exit(0)
         @pyqtSlot()
@@ -252,6 +252,7 @@ if HAS_DBUS:
 class OSIntegration(QObject):
     play_triggered = pyqtSignal()
     pause_triggered = pyqtSignal()
+    stop_triggered = pyqtSignal()
     toggle_triggered = pyqtSignal()
     next_triggered = pyqtSignal()
     prev_triggered = pyqtSignal()
@@ -371,7 +372,7 @@ class OSIntegration(QObject):
             self.prev_triggered.emit()
             return True
         if hotkey_id == HOTKEY_MEDIA_STOP:
-            self.pause_triggered.emit()
+            self.stop_triggered.emit()
             return True
         return False
 
@@ -382,7 +383,10 @@ class OSIntegration(QObject):
         if command == APPCOMMAND_MEDIA_PLAY:
             self.play_triggered.emit()
             return True
-        if command in (APPCOMMAND_MEDIA_PAUSE, APPCOMMAND_MEDIA_STOP):
+        if command == APPCOMMAND_MEDIA_STOP:
+            self.stop_triggered.emit()
+            return True
+        if command == APPCOMMAND_MEDIA_PAUSE:
             self.pause_triggered.emit()
             return True
         if command == APPCOMMAND_MEDIA_NEXTTRACK:

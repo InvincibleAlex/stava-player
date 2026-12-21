@@ -286,8 +286,9 @@ class MainApp(QMainWindow):
         self.nav_controller = NavigationController(self)
         
         self.os_integration = OSIntegration(self)
-        self.os_integration.play_triggered.connect(self.playback.toggle_play_ui)
-        self.os_integration.pause_triggered.connect(self.playback.toggle_play_ui)
+        self.os_integration.play_triggered.connect(self.playback.play)
+        self.os_integration.pause_triggered.connect(self.playback.pause)
+        self.os_integration.stop_triggered.connect(self.playback.stop)
         self.os_integration.toggle_triggered.connect(self.playback.toggle_play_ui)
         self.os_integration.next_triggered.connect(self.playback.play_next)
         self.os_integration.prev_triggered.connect(self.playback.play_prev)
@@ -793,7 +794,7 @@ class MainApp(QMainWindow):
         if getattr(self, 'ui_eq', None):
             self.ui_eq.force_restore_true_values_for_save()
         if hasattr(self, 'playback'):
-            self.playback.flush_statistics()
+            self.playback.shutdown()
         if not self._skip_settings_save_once:
             # 🔥 Salvăm totul folosind noul Manager (inclusiv EQ)
             self.session.save_session()

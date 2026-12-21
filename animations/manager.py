@@ -147,14 +147,6 @@ class AnimationManager:
                 pass
         self._overlays.clear()
 
-        # Pre-setăm artwork-ul nou pe lbl_art înainte de a-l face vizibil (evită flash-ul cu arta veche)
-        pending_pix = getattr(self, '_pending_art_pixmap', None)
-        if pending_pix and not pending_pix.isNull() and hasattr(self.main.ui_player, 'lbl_art'):
-            try:
-                self.main.ui_player.lbl_art.set_art(pending_pix.toImage())
-            except Exception:
-                pass
-        self._pending_art_pixmap = None
         
         # Ștergem snapshot-ul de fade out dacă există
         if hasattr(self.main, 'snapshot_overlay'):
@@ -403,7 +395,6 @@ class AnimationManager:
 
         # 5. Construim Animațiile
         self.main.anim_group = QParallelAnimationGroup()
-        self._pending_art_pixmap = pixmap  # Păstrăm pentru _cleanup
         
         self._create_overlay_anim(self.main.anim_group, pixmap, start_rect, end_rect, start_radius, 20.0, "cover")
         
