@@ -51,6 +51,10 @@ class DiscordPresenceManager(QObject):
         self._activity_type = None
         self._artwork_lock = threading.Lock()
         self._pending_artwork = None
+        self._artwork_lookup = None
+        self._start_ts = None
+        self._publish_lock = threading.Lock()
+        self._pending_publish = None
         self._artwork_running = False
         self.artwork_resolved.connect(self._on_artwork_resolved)
 
@@ -68,6 +72,7 @@ class DiscordPresenceManager(QObject):
         if self._closed:
             return
         was_enabled = self.enabled
+        old_artwork = (self.online_artwork_enabled, self.large_image_key)
         new_enabled = self.settings.value("discord_presence_enabled", False, type=bool)
         new_client_id = str(
             self.settings.value("discord_client_id", DEFAULT_DISCORD_CLIENT_ID, type=str)
@@ -113,7 +118,9 @@ class DiscordPresenceManager(QObject):
             self.clear()
             return
 
-        if not was_enabled:
+        if not was_enabled or old_artwork != (self.online_artwork_enabled, self.large_image_key):
+            self._artwork_lookup_generation += 1
+            self._resolved_large_image = ""
             self._start_artwork_lookup_if_needed(self._artwork_lookup_generation)
         self._request_publish()
 
@@ -131,6 +138,7 @@ class DiscordPresenceManager(QObject):
         if is_playing is not None:
             self.is_playing = bool(is_playing)
 
+        self._start_ts = int(time.time() - self.elapsed)
         self._start_artwork_lookup_if_needed(self._artwork_lookup_generation)
         self._request_publish()
 
@@ -138,10 +146,10 @@ class DiscordPresenceManager(QObject):
         self.is_playing = bool(is_playing)
         if elapsed is not None:
             self.elapsed = max(0.0, float(elapsed or 0.0))
+        self._start_ts = int(time.time() - self.elapsed)
         self._request_publish()
 
     def clear(self):
-        self._last_payload = None
         self._enqueue_command("clear")
 
     def shutdown(self):
@@ -180,7 +188,7 @@ class DiscordPresenceManager(QObject):
             payload["small_text"] = self._build_small_text()
 
         if self.duration > 0 and (self.is_playing or self.pause_behavior == "keep_running_timer"):
-            start_ts = int(time.time() - self.elapsed)
+            start_ts = self._start_ts if self._start_ts is not None else int(time.time() - self.elapsed)
             payload["start"] = start_ts
             payload["end"] = start_ts + int(self.duration)
 
@@ -257,7 +265,11 @@ class DiscordPresenceManager(QObject):
                 continue
             try:
                 from core.discord_artwork_lookup import DiscordArtworkLookup
-                resolved = DiscordArtworkLookup().resolve(title=title, artist=artist, album=album)
+                if self._artwork_lookup is None:
+                    self._artwork_lookup = DiscordArtworkLookup()
+                lookup = self._artwork_lookup
+                lookup.cancelled = lambda: self._closed or generation != self._artwork_lookup_generation
+                resolved = lookup.resolve(title=title, artist=artist, album=album)
                 if generation == self._artwork_lookup_generation and not self._closed:
                     self.artwork_resolved.emit(generation, resolved or "")
             except Exception as error:
@@ -363,7 +375,18 @@ class DiscordPresenceManager(QObject):
                 return
             self._worker_thread = threading.Thread(target=self._worker_loop, name="DiscordPresenceWorker", daemon=True)
             self._worker_thread.start()
-        self._command_queue.put((kind, payload))
+        # A queued publish owns one mutable slot. Control commands invalidate
+        # that slot so a later track can never jump ahead of a disconnect.
+        with self._publish_lock:
+            if kind == "publish":
+                if self._pending_publish is not None:
+                    self._pending_publish[0] = payload
+                    return
+                self._pending_publish = [payload]
+                payload = self._pending_publish
+            else:
+                self._pending_publish = None
+            self._command_queue.put((kind, payload))
 
     def _worker_loop(self):
         """ Runs on the background thread for the app's lifetime, processing
@@ -380,7 +403,11 @@ class DiscordPresenceManager(QObject):
             elif kind == "disconnect":
                 self._worker_disconnect()
             elif kind == "publish":
-                self._worker_publish(payload)
+                with self._publish_lock:
+                    if payload is not self._pending_publish:
+                        continue
+                    self._pending_publish = None
+                self._worker_publish(payload[0])
 
     def _worker_ensure_connection(self):
         if not self.enabled or self._presence_class is None:
@@ -400,6 +427,7 @@ class DiscordPresenceManager(QObject):
             return False
 
     def _worker_disconnect(self):
+        self._last_payload = None
         if self.rpc is not None:
             try:
                 self.rpc.close()
@@ -419,6 +447,8 @@ class DiscordPresenceManager(QObject):
     def _worker_publish(self, payload):
         if not self.enabled:
             return
+        if self.connected and payload == self._last_payload:
+            return
         if not self._worker_ensure_connection():
             return
 
@@ -426,5 +456,5 @@ class DiscordPresenceManager(QObject):
             self._publish_payload(payload)
             self._last_payload = dict(payload)
         except Exception as e:
-            self.connected = False
+            self._worker_disconnect()
             self._log_debug(f"Discord RPC update failed: {e}")

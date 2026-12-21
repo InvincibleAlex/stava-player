@@ -1,3 +1,6 @@
+import http.client
+from collections import OrderedDict
+import urllib.error
 import hashlib
 import json
 import os
@@ -17,6 +20,11 @@ class DiscordArtworkLookup:
     USER_AGENT = "StavaPlayer/1.0 (Discord artwork lookup; contact: local-app)"
 
     def __init__(self):
+        self.cancelled = lambda: False
+        self._retry_after = {}
+        self._responses = OrderedDict()
+        self._response_bytes = 0
+        self._failed = False
         self.cache_dir = os.path.join(get_cache_root(), self.CACHE_DIR_NAME)
         os.makedirs(self.cache_dir, exist_ok=True)
 
@@ -30,8 +38,13 @@ class DiscordArtworkLookup:
         if cached is not None:
             return cached or None
 
+        self._failed = False
         artwork_url = self._lookup_cover_art_archive(normalized)
-        self._store_cache(cache_path, normalized, artwork_url)
+        if self.cancelled():
+            return None
+        # A timeout is not evidence that the artwork is missing.
+        if artwork_url or not self._failed:
+            self._store_cache(cache_path, normalized, artwork_url)
         return artwork_url
 
     def _normalize_metadata(self, title, artist, album):
@@ -62,20 +75,17 @@ class DiscordArtworkLookup:
         return os.path.join(self.cache_dir, f"{digest}.json")
 
     def _load_cache(self, cache_path):
-        if not os.path.exists(cache_path):
-            return None
-
         try:
             with open(cache_path, "r", encoding="utf-8") as handle:
                 payload = json.load(handle)
         except Exception:
             return None
 
-        if int(payload.get("version", 0) or 0) != self.CACHE_FORMAT_VERSION:
+        if not isinstance(payload, dict) or payload.get("version") != self.CACHE_FORMAT_VERSION:
             return None
 
-        expires_at = float(payload.get("expires_at", 0.0) or 0.0)
-        if expires_at < time.time():
+        expires_at = payload.get("expires_at")
+        if not isinstance(expires_at, (int, float)) or expires_at < time.time():
             return None
 
         return str(payload.get("artwork_url", "") or "")
@@ -134,7 +144,10 @@ class DiscordArtworkLookup:
             if query and query not in queries:
                 queries.append(query)
 
-        candidates = []
+        best_candidate = None
+        best_score = -1
+        max_score = 1 + sum(weight for key, weight in (("title", 6), ("artist", 5), ("album", 4))
+                            if self._normalize_for_match(normalized.get(key)))
         seen_ids = set()
         for query in queries:
             payload = self._request_json(
@@ -151,15 +164,14 @@ class DiscordArtworkLookup:
                 if item_id in seen_ids:
                     continue
                 seen_ids.add(item_id)
-                candidates.append(item)
-
-        best_candidate = None
-        best_score = -1
-        for item in candidates:
-            score = self._score_itunes_candidate(normalized, item)
-            if score > best_score:
-                best_score = score
-                best_candidate = item
+                score = self._score_itunes_candidate(normalized, item)
+                if score > best_score:
+                    best_score = score
+                    best_candidate = item
+                if best_score == max_score:
+                    break
+            if best_score == max_score:
+                break
 
         if best_candidate is None or best_score < 4:
             return None
@@ -274,24 +286,53 @@ class DiscordArtworkLookup:
         return release_id or None
 
     def _request_json(self, url):
-        request = urllib.request.Request(
-            url,
-            headers={
-                "User-Agent": self.USER_AGENT,
-                "Accept": "application/json",
-            },
-        )
+        if self.cancelled():
+            return None
+        # Reuse identical album, release and fallback searches across tracks.
+        cached = self._responses.pop(url, None)
+        if cached is not None:
+            expires, size, data = cached
+            if expires > time.monotonic():
+                self._responses[url] = cached
+                return data
+            self._response_bytes -= size
+
+        host = urllib.parse.urlsplit(url).hostname
+        if self._retry_after.get(host, 0) > time.monotonic():
+            self._failed = True
+            return None
+        request = urllib.request.Request(url, headers={
+            "User-Agent": self.USER_AGENT, "Accept": "application/json",
+        })
         try:
             with urllib.request.urlopen(request, timeout=8) as response:
-                charset = response.headers.get_content_charset("utf-8")
-                raw_text = response.read().decode(charset, errors="replace")
-        except Exception:
+                raw = response.read()
+                if self.cancelled():
+                    return None
+                data = json.loads(raw.decode(response.headers.get_content_charset("utf-8")))
+        except urllib.error.HTTPError as error:
+            if error.code in (429, 503):
+                try:
+                    wait = int((error.headers or {}).get("Retry-After", 30))
+                except ValueError:
+                    wait = 30
+                self._retry_after[host] = time.monotonic() + max(1, wait)
+            error.close()
+            if error.code != 404:
+                self._failed = True
+            return None
+        except (OSError, ValueError, LookupError, http.client.HTTPException):
+            self._failed = True
             return None
 
-        try:
-            return json.loads(raw_text)
-        except Exception:
-            return None
+        size = len(raw)
+        if isinstance(data, dict) and size <= 512 * 1024:
+            self._responses[url] = (time.monotonic() + 900, size, data)
+            self._response_bytes += size
+            while len(self._responses) > 64 or self._response_bytes > 2 * 1024 * 1024:
+                _, (_, removed, _) = self._responses.popitem(last=False)
+                self._response_bytes -= removed
+        return data
 
     def _is_http_url(self, value):
         text = str(value or "").strip()
