@@ -461,7 +461,7 @@ class SettingsTab(QWidget):
         audio_ext = ", ".join(ext.lstrip(".") for ext in PlaylistScanner.AUDIO_EXT)
         cue_ext = ", ".join(ext.lstrip(".") for ext in PlaylistScanner.CUE_EXT)
 
-        add_info_row("Versiune:", "1.0")
+        add_info_row("Versiune:", "1.1.0")
         add_info_row("Runtime:", f"Python {platform.python_version()} • {platform.system()} {platform.release()}")
         add_info_row("Interfață:", f"PyQt {versions['pyqt']} (Qt {versions['qt']})")
         add_info_row("Bibliotecă audio:", "BASS (un4seen) — bass.dll / libbass")
