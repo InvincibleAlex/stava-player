@@ -1,3 +1,6 @@
+import sqlite3
+from contextlib import closing
+from threading import Event
 import os
 from .playlist_scanner import PlaylistScanner
 from .playlist_helpers import PlaylistHelpers
@@ -25,6 +28,34 @@ class _HeaderArtLoadJob(QRunnable):
         reader.setAutoTransform(True)
         image = reader.read()
         self.signals.loaded.emit(self.request_id, self.art_path or "", image, self.update_background)
+
+class _SearchSignals(QObject):
+    ready = pyqtSignal(int, object)
+
+
+class _SearchJob(QRunnable):
+    def __init__(self, logic, generation, text):
+        super().__init__()
+        self.logic = logic
+        self.generation = generation
+        self.text = text
+        self.cancelled = Event()
+        self.signals = _SearchSignals()
+
+    def run(self):
+        try:
+            with closing(self.logic.db.open_connection()) as conn:
+                conn.set_progress_handler(self.cancelled.is_set, 2000)
+                conn.execute("BEGIN")
+                results = self.logic.search_results(conn, self.text)
+        except sqlite3.Error as error:
+            if self.cancelled.is_set():
+                return
+            print(f"Search failed: {error}")
+            results = ([], [], [], {})
+        if not self.cancelled.is_set():
+            self.signals.ready.emit(self.generation, results)
+
 
 class _DirectorySignals(QObject):
     ready = pyqtSignal(int, str, str, list, list)
@@ -120,6 +151,9 @@ class PlaylistViewManager:
         self._search_debounce_timer.setSingleShot(True)
         self._search_debounce_timer.setInterval(200)
         self._search_debounce_timer.timeout.connect(self._execute_pending_search)
+        self._search_pool = QThreadPool()
+        self._search_pool.setMaxThreadCount(1)
+        self._search_cancel = None
         self._pending_search_text = ""
 
     def _animate_list_change(self, update_func, total_duration=250):
@@ -214,7 +248,15 @@ class PlaylistViewManager:
         self._stats_generation += 1
         self._stats_pool.clear()
 
+    def _cancel_search(self):
+        self._search_debounce_timer.stop()
+        if self._search_cancel is not None:
+            self._search_cancel.set()
+            self._search_cancel = None
+            self._search_pool.clear()
+
     def _next_population_generation(self):
+        self._cancel_search()
         self._populate_generation += 1
         return self._populate_generation
 
@@ -924,6 +966,7 @@ class PlaylistViewManager:
 
     def on_search_text_changed(self, text):
         if not self.logic.library_root: return
+        self._cancel_search()
         if not text.strip():
             # Curățarea căutării trebuie să fie instant, nu are rost să o amânăm.
             self._search_debounce_timer.stop()
@@ -943,67 +986,62 @@ class PlaylistViewManager:
             self.tab.stack.setCurrentIndex(1)
             self.tab.btn_back.show()
 
-        self.tab.list_virtualizer.set_enabled(False)
-        self.tab.list_virtualizer.bump_generation()
+        generation = self._next_population_generation()
         self._cancel_folder_stats_hydration()
-        self._next_population_generation()
+        self.tab.list_virtualizer.bump_generation()
         self.file_list.clear()
         self.tab.lbl_path.setText(f"Searching: '{text}'")
-        matched_songs, matched_albums, matched_folders = self.logic.search_items(text)
+        job = _SearchJob(self.logic, generation, text)
+        self._search_cancel = job.cancelled
+        job.signals.ready.connect(self._display_search, Qt.ConnectionType.QueuedConnection)
+        self._search_pool.start(job)
+
+    def _display_search(self, generation, results):
+        if generation != self._populate_generation or self._search_cancel is None:
+            return
+        albums, folders, songs, stats = results
+        rows = []
+        for label, kind, entries in (("Albums", "dir", albums), ("Folders", "dir", folders),
+                                     ("All Songs", "file", songs)):
+            if entries:
+                rows.append(("separator", label))
+                rows.extend((kind, entry) for entry in entries)
+
         row_h = int(84 * self.tab.global_zoom)
-        
-        # Înălțime redusă (Textul stă sus, deci restul spațiului e paddingul spre piesa de jos)
-        sep_h = 18  # Înălțime logică, scalată de delegate.
 
-        def _add_sep(title):
-            s = PlaylistModelItem()
-            s.setData(Qt.ItemDataRole.DisplayRole, title)
-            s.setData(ROLE_ITEM_TYPE, "separator")
-            s.setFlags(Qt.ItemFlag.NoItemFlags)
-            s.setSizeHint(QSize(100, sep_h))
-            self.file_list.addItem(s)
+        def make_item(row):
+            kind, entry = row
+            item = PlaylistModelItem()
+            item.setData(ROLE_ITEM_TYPE, kind)
+            if kind == "separator":
+                item.setData(Qt.ItemDataRole.DisplayRole, entry)
+                item.setFlags(Qt.ItemFlag.NoItemFlags)
+                item.setSizeHint(QSize(100, 18))
+                return item
+            if kind == "dir":
+                path = entry
+                title = os.path.basename(path)
+                subtitle = "... | ..."
+                if path in stats:
+                    count, seconds = stats[path]
+                    subtitle = f"{count} | {self.logic.format_seconds(seconds)}"
+            else:
+                path, title, artist, album, duration, art = entry
+                if path not in self.logic.meta_cache:
+                    source = PlaylistScanner.resolve_audio_path(path)
+                    ext = os.path.splitext(source)[1].upper().replace(".", "")
+                    self.logic.meta_cache[path] = (title, artist, album, duration or 0, ext)
+                    if art:
+                        self.logic.art_paths_cache[path] = art
+                title, subtitle, _, duration, ext = self.logic.get_metadata(path)
+                item.setData(ROLE_INFO, f"{duration} | {ext}")
+            item.setData(Qt.ItemDataRole.DisplayRole, title)
+            item.setData(Qt.ItemDataRole.UserRole, path)
+            item.setData(ROLE_SUBTITLE, subtitle)
+            item.setSizeHint(QSize(100, row_h))
+            return item
 
-        if matched_albums:
-            _add_sep("Albums")
-            for folder in sorted(list(matched_albums)):
-                info_text = self._folder_info_text(folder)
-                item = PlaylistModelItem()
-                item.setData(Qt.ItemDataRole.DisplayRole, os.path.basename(folder))
-                item.setData(Qt.ItemDataRole.UserRole, folder)
-                item.setData(ROLE_ITEM_TYPE, "dir")
-                item.setData(ROLE_SUBTITLE, info_text)
-                item.setSizeHint(QSize(100, row_h))
-                self.file_list.addItem(item)
-        
-        if matched_folders:
-            pure_folders = [f for f in matched_folders if f not in matched_albums]
-            if pure_folders:
-                _add_sep("Folders")
-                for folder in sorted(pure_folders):
-                    info_text = self._folder_info_text(folder)
-                    item = PlaylistModelItem()
-                    item.setData(Qt.ItemDataRole.DisplayRole, os.path.basename(folder))
-                    item.setData(Qt.ItemDataRole.UserRole, folder)
-                    item.setData(ROLE_ITEM_TYPE, "dir")
-                    item.setData(ROLE_SUBTITLE, info_text)
-                    item.setSizeHint(QSize(100, row_h))
-                    self.file_list.addItem(item)
-
-        if matched_songs:
-            _add_sep("All Songs")
-            for f in matched_songs[:100]:
-                title, artist, album, duration, ext = self.logic.get_metadata(f)
-                info_tech = f"{duration} | {ext}"
-                item = PlaylistModelItem()
-                item.setData(Qt.ItemDataRole.DisplayRole, title)
-                item.setData(Qt.ItemDataRole.UserRole, f)
-                item.setData(ROLE_ITEM_TYPE, "file")
-                item.setData(ROLE_SUBTITLE, artist)
-                item.setData(ROLE_INFO, info_tech)
-                item.setSizeHint(QSize(100, row_h))
-                self.file_list.addItem(item)
-
-        self.tab.list_virtualizer.set_enabled(True)
+        self._populate_rows_chunked(rows, make_item, first_chunk=110)
         self._hydrate_folder_stats_later()
 
     # --- CONTEXT MENU LOGIC ---

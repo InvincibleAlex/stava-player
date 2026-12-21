@@ -242,12 +242,16 @@ class PlaylistLogic:
         return None
 
     def _folder_totals(self, folder_path):
+        return self._query_folder_totals(self.db.conn, folder_path)
+
+    @staticmethod
+    def _query_folder_totals(conn, folder_path):
         prefix = os.path.join(folder_path, "")
         escaped = prefix.replace("!", "!!").replace("%", "!%").replace("_", "!_")
-        return self.db.fetch_one(
+        return conn.execute(
             "SELECT COUNT(*), SUM(duration) FROM songs WHERE path LIKE ? ESCAPE '!'",
             (escaped + "%",),
-        )
+        ).fetchone()
 
     def get_folder_stats(self, folder_path, physical_count=None):
         """ 
@@ -708,46 +712,40 @@ class PlaylistLogic:
         if not self.current_path or not self.library_root: return ""
         return os.path.relpath(self.current_path, os.path.dirname(self.library_root))
 
-    def search_items(self, text):
-        if not text: return [], [], []
-        
-        text_like = f"%{text}%"
-        
-        # 1. Căutare Piese (Songs) - SQL LIKE
-        # Căutăm în titlu, artist, album și path
-        query_songs = """
-            SELECT path FROM songs 
+    @staticmethod
+    def search_results(conn, text):
+        """Read a consistent snapshot using the search worker's own connection."""
+        pattern = f"%{text}%"
+        songs = conn.execute("""
+            SELECT path, title, artist, album, duration, art_path FROM songs
             WHERE title LIKE ? OR artist LIKE ? OR album LIKE ? OR path LIKE ?
-            LIMIT 200
-        """
-        rows_songs = self.db.fetch_all(query_songs, (text_like, text_like, text_like, text_like))
-        matched_songs = [row['path'] for row in rows_songs]
-        
-        matched_albums = set()
-        matched_folders = set()
-
-        # 2. Căutare Albume (Metadata Match)
-        # Găsim piesele care au albumul matching și adăugăm folderul lor la albume
-        query_albums_meta = "SELECT path FROM songs WHERE album LIKE ? LIMIT 50"
-        rows_albums = self.db.fetch_all(query_albums_meta, (text_like,))
-        for row in rows_albums:
-            folder = os.path.dirname(row['path'])
-            matched_albums.add(folder)
-
-        # 3. Căutare Foldere (Path Match)
-        query_folders = "SELECT path FROM folders WHERE path LIKE ? LIMIT 50"
-        rows_folders = self.db.fetch_all(query_folders, (text_like,))
-        
-        for row in rows_folders:
-            f_path = row['path']
-            f_name = os.path.basename(f_path)
-            # Dacă numele folderului conține textul -> Album/Folder Principal
-            if text.lower() in f_name.lower():
-                matched_albums.add(f_path)
+            LIMIT 100
+        """, (pattern,) * 4).fetchall()
+        albums = {os.path.dirname(row[0]) for row in conn.execute(
+            "SELECT path FROM songs WHERE album LIKE ? LIMIT 50", (pattern,))}
+        folders = set()
+        needle = text.lower()
+        for (path,) in conn.execute("SELECT path FROM folders WHERE path LIKE ? LIMIT 50", (pattern,)):
+            if needle in os.path.basename(path).lower():
+                albums.add(path)
             else:
-                matched_folders.add(f_path)
-                
-        return matched_songs, list(matched_albums), list(matched_folders)
+                folders.add(path)
+
+        stats = {}
+        paths = albums | folders
+        if paths:
+            marks = ",".join("?" for _ in paths)
+            for path, count, duration in conn.execute(
+                f"SELECT path, song_count, total_duration FROM folders WHERE path IN ({marks})",
+                tuple(paths),
+            ):
+                if count is not None:
+                    stats[path] = (count, duration or 0)
+            for path in paths - stats.keys():
+                count, duration = PlaylistLogic._query_folder_totals(conn, path)
+                if count:
+                    stats[path] = (count, duration or 0)
+        return sorted(albums), sorted(folders - albums), songs, stats
 
     @staticmethod
     def format_seconds(total_seconds):

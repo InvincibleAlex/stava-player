@@ -65,8 +65,8 @@ app = BUNDLE(
         'CFBundleName': app_name,
         'CFBundleDisplayName': app_name,
         'CFBundleIdentifier': 'com.stava.player',
-        'CFBundleShortVersionString': '1.5.0',
-        'CFBundleVersion': '1.5.0',
+        'CFBundleShortVersionString': '1.6.0',
+        'CFBundleVersion': '1.6.0',
         'NSHighResolutionCapable': 'True',
     },
 )
