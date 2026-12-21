@@ -60,6 +60,7 @@ BASS_FX_BFX_BQF = 0x10013
 BASS_FX_BFX_FREEVERB = 0x10016
 BASS_FX_FREESOURCE = 0x10000 
 BASS_ATTRIB_VOL = 2
+BASS_ATTRIB_BUFFER = 13
 BASS_STREAM_DECODE = 0x200000
 BASS_SAMPLE_FLOAT = 256
 BASS_SAMPLE_MONO = 2
@@ -248,6 +249,7 @@ class BassLoader:
         bass.BASS_ChannelPlay.argtypes = [ctypes.c_ulong, ctypes.c_bool]
         bass.BASS_ChannelStart.argtypes = [ctypes.c_ulong]
         bass.BASS_ChannelStart.restype = ctypes.c_bool
+        bass.BASS_ChannelGetAttribute.argtypes = [ctypes.c_ulong, ctypes.c_ulong, ctypes.POINTER(ctypes.c_float)]
         bass.BASS_ChannelSetAttribute.argtypes = [ctypes.c_ulong, ctypes.c_ulong, ctypes.c_float]
         bass.BASS_ChannelSetFX.argtypes = [ctypes.c_ulong, ctypes.c_ulong, ctypes.c_int]
         bass.BASS_ChannelSetFX.restype = ctypes.c_ulong
@@ -303,6 +305,8 @@ class BassLoader:
         if bass_vst:
             bass_vst.BASS_VST_ChannelSetDSP.argtypes = [ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int]
             bass_vst.BASS_VST_ChannelSetDSP.restype = ctypes.c_ulong
+            if hasattr(bass_vst, 'BASS_VST_ChannelRemoveDSP'):
+                bass_vst.BASS_VST_ChannelRemoveDSP.argtypes = [ctypes.c_ulong, ctypes.c_ulong]
             bass_vst.BASS_VST_SetParam.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_float]
             if hasattr(bass_vst, 'BASS_VST_SetBypass'):
                 bass_vst.BASS_VST_SetBypass.argtypes = [ctypes.c_ulong, ctypes.c_bool]

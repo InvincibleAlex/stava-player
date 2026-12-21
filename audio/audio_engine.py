@@ -15,7 +15,7 @@ from audio.bass_wrapper import (BassLoader, BASS_CHANNELINFO, BASS_BFX_PEAKEQ,
                           BASS_BFX_COMPRESSOR2, 
                           BASS_BFX_REVERB, BASS_BFX_FREEVERB,
                           BASS_BFX_BQF, BASS_BFX_BQF_LOWSHELF, BASS_BFX_BQF_HIGHSHELF,
-                          BASS_ATTRIB_TEMPO, BASS_ATTRIB_PAN, BASS_ATTRIB_VOL,
+                          BASS_ATTRIB_TEMPO, BASS_ATTRIB_PAN, BASS_ATTRIB_VOL, BASS_ATTRIB_BUFFER,
                           BASS_FX_BFX_PEAKEQ, BASS_FX_BFX_BQF, BASS_FX_BFX_COMPRESSOR2,
                           BASS_FX_BFX_REVERB, BASS_FX_BFX_FREEVERB, BASS_FX_FREESOURCE,
                           BASS_STREAM_DECODE, BASS_SAMPLE_FLOAT, BASS_DATA_FLOAT, BASS_DATA_FFT256,
@@ -94,13 +94,13 @@ class AudioEngine(QObject):
         self._last_treble_knob = 0.0
         self.bass_shelf_freq = 90.0
         self.treble_shelf_freq = 10000.0
-        self._last_bass_shelf_log = None
-        self._last_treble_shelf_log = None
         self._wider_inactive_logged = False
         self._eq_unavailable_logged = False
         self._fx_type_ids = {}
         self._eq_bands_gains = {i: 0.0 for i in range(20)}
-        self._limiter_handles = set()
+        self._applied_eq = {}
+        self._applied_reverb = None
+        self._limiter_applied = False
         self._last_reverb_debug_state = None
 
         self.bass, self.bass_fx, self.bass_vst = BassLoader.load_libraries()
@@ -384,11 +384,17 @@ class AudioEngine(QObject):
             self.fx_limit_handle or
             self.fx_reverb_handle or
             self.fx_vst_handle or
-            self.fx_stereo_handle or
-            self._limiter_handles
+            self.fx_stereo_handle
         )
 
-    def load_and_play(self, filepath, play_now=True):
+    def _limit_playback_buffer(self):
+        # Keep shorter device settings and fall back to BASS defaults if unsupported.
+        current = ctypes.c_float()
+        if self.bass.BASS_ChannelGetAttribute(self.stream, BASS_ATTRIB_BUFFER, ctypes.byref(current)):
+            if current.value > 0.150:
+                self.bass.BASS_ChannelSetAttribute(self.stream, BASS_ATTRIB_BUFFER, 0.150)
+
+    def load_and_play(self, filepath, play_now=True, before_start=None):
         self._wanted.clear()
         self._remove_sync()
         self._track = filepath
@@ -435,6 +441,8 @@ class AudioEngine(QObject):
             self.format_gain_db = 0.0
 
         if self.stream:
+            self._limit_playback_buffer()
+            self._reset_fx_state()
             # Resetăm handle-urile FX (ele sunt legate de stream-ul vechi)
             self.fx_eq_handle = 0
             self.fx_limit_handle = 0
@@ -466,6 +474,8 @@ class AudioEngine(QObject):
             self.bass.BASS_ChannelSetAttribute(self.stream, BASS_ATTRIB_PAN, self.balance_pan)
             if self.master_dsp_enabled:
                 self.init_effects()
+            if before_start and self.master_dsp_enabled:
+                before_start()
             self._maybe_open_debug_vst_ui()
             return not play_now or bool(self.bass.BASS_ChannelStart(self.stream))
         return False
@@ -539,7 +549,14 @@ class AudioEngine(QObject):
         return self.bass.BASS_ChannelIsActive(self.stream) == 1
 
     # --- DSP & EFECTE ---
+    def _reset_fx_state(self):
+        self._applied_eq.clear()
+        self._eq_bands_gains.clear()
+        self._applied_reverb = None
+        self._limiter_applied = False
+
     def _remove_master_fx_handles(self):
+        self._reset_fx_state()
         if not self.stream:
             return
         for attr in (
@@ -552,17 +569,13 @@ class AudioEngine(QObject):
             handle = getattr(self, attr, 0)
             if handle:
                 try:
-                    self.bass.BASS_ChannelRemoveFX(self.stream, handle)
+                    if attr == 'fx_vst_handle' and hasattr(self.bass_vst, 'BASS_VST_ChannelRemoveDSP'):
+                        self.bass_vst.BASS_VST_ChannelRemoveDSP(self.stream, handle)
+                    else:
+                        self.bass.BASS_ChannelRemoveFX(self.stream, handle)
                 except:
                     pass
                 setattr(self, attr, 0)
-        if self._limiter_handles:
-            for handle in list(self._limiter_handles):
-                try:
-                    self.bass.BASS_ChannelRemoveFX(self.stream, handle)
-                except:
-                    pass
-            self._limiter_handles.clear()
 
     def _attach_fx_with_fallback(self, priority, candidate_types, label):
         if not self.stream:
@@ -594,16 +607,6 @@ class AudioEngine(QObject):
         
         if self.limiter_on: 
             self._apply_limiter_internal()
-        print("DEBUG EQ: post init -> chain cleanly reset for dynamic attachment")
-        try:
-            print(f"DEBUG EQ: fx types mapping -> {self._fx_type_ids}")
-        except:
-            pass
-        # Run a quick diagnostic to verify FX parameter application
-        try:
-            self._diagnose_fx()
-        except Exception:
-            pass
 
     def set_parametric_eq(self, band, freq, gain, bandwidth=2.5):
         if not self.stream or not self.master_dsp_enabled:
@@ -620,7 +623,10 @@ class AudioEngine(QObject):
             print(f"DEBUG EQ: requested band {band_int} out of range, clamping to 19")
             band_int = 19
             
-        self._eq_bands_gains[band_int] = float(gain)
+        params = (float(freq), float(gain), float(bandwidth))
+        if self.fx_eq_handle and self._applied_eq.get(band_int) == params:
+            return
+        self._eq_bands_gains[band_int] = params[1]
         
         # Verificăm dacă absolut TOATE benzile EQ sunt la 0
         all_zero = all(abs(g) < 0.001 for g in self._eq_bands_gains.values())
@@ -630,6 +636,7 @@ class AudioEngine(QObject):
                 try: self.bass.BASS_ChannelRemoveFX(self.stream, self.fx_eq_handle)
                 except: pass
                 self.fx_eq_handle = 0
+                self._applied_eq.clear()
             return
             
         if not self.fx_eq_handle:
@@ -648,7 +655,10 @@ class AudioEngine(QObject):
         eq.fGain = float(gain)
         eq.lChannel = -1
         ok = self.bass_fx.BASS_FXSetParameters(self.fx_eq_handle, ctypes.byref(eq))
-        if not ok:
+        if ok:
+            self._applied_eq[band_int] = params
+        else:
+            self._applied_eq.pop(band_int, None)
             try:
                 err = self.bass.BASS_ErrorGetCode()
                 print(f"DEBUG EQ: BASS_FXSetParameters(parametric) failed -> err={err}")
@@ -656,13 +666,9 @@ class AudioEngine(QObject):
                 print("DEBUG EQ: BASS_FXSetParameters(parametric) failed")
 
     def set_master_dsp(self, enabled):
-        prev_enabled = bool(self.master_dsp_enabled)
         self.master_dsp_enabled = enabled
         if not self.stream: return
         if enabled:
-            # Dacă se reaplică ON peste ON, reinițializăm curat ca să nu rămână FX duplicate
-            if prev_enabled:
-                self._remove_master_fx_handles()
             self.apply_preamp_volume()
             self.init_effects()
             self._apply_bass_shelf()
@@ -773,7 +779,6 @@ class AudioEngine(QObject):
         if hasattr(self.bass_vst, 'BASS_VST_SetBypass'):
             self.bass_vst.BASS_VST_SetBypass(self.fx_vst_handle, is_bypassed)
             
-        print(f"DEBUG WIDER: SetParam width={width:.4f} low_bypass={low_bypass:.4f} bypassed={is_bypassed} handle={self.fx_vst_handle}")
 
     def _log_wider_inactive_once(self, reason):
         if not self._wider_inactive_logged:
@@ -821,11 +826,6 @@ class AudioEngine(QObject):
         # Aplicăm pe Band 0
         self.set_parametric_eq(0, center_freq, gain, bandwidth=bw_octaves)
         
-        log_state = (round(center_freq, 2), round(gain, 3), round(bw_octaves, 2))
-        if log_state != self._last_bass_shelf_log:
-            self._last_bass_shelf_log = log_state
-            print(f"DEBUG TONE: Bass mapped to PeakEQ Band 0: center={center_freq}Hz gain={gain}dB bw={bw_octaves:.2f}oct")
-
     def _diagnose_fx(self):
         if not self.stream:
             print("DEBUG EQ DIAG: no stream to diagnose")
@@ -933,11 +933,6 @@ class AudioEngine(QObject):
         # Aplicăm pe Band 1
         self.set_parametric_eq(1, center_freq, gain, bandwidth=bw_octaves)
         
-        log_state = (round(center_freq, 2), round(gain, 3), round(bw_octaves, 2))
-        if log_state != self._last_treble_shelf_log:
-            self._last_treble_shelf_log = log_state
-            print(f"DEBUG TONE: Treble mapped to PeakEQ Band 1: center={center_freq}Hz gain={gain}dB bw={bw_octaves:.2f}oct")
-
     def set_bass_knob(self, value_0_to_100):
         """Knob pentru Bass: 0 = 0dB, 100 = +15dB (boost-only)."""
         try:
@@ -989,20 +984,6 @@ class AudioEngine(QObject):
 
         if not self.stream:
             return True
-
-        if self._limiter_handles:
-            for handle in list(self._limiter_handles):
-                try:
-                    self.bass.BASS_ChannelRemoveFX(self.stream, handle)
-                except:
-                    pass
-            self._limiter_handles.clear()
-        if self.fx_limit_handle:
-            try:
-                self.bass.BASS_ChannelRemoveFX(self.stream, self.fx_limit_handle)
-            except:
-                pass
-            self.fx_limit_handle = 0
 
         if self.master_dsp_enabled:
             self.init_effects()
@@ -1059,17 +1040,13 @@ class AudioEngine(QObject):
                 except: pass
                 self.fx_limit_handle = 0
                 print("DEBUG EQ: Limiter bypassed (OFF)")
-            if self._limiter_handles:
-                for handle in list(self._limiter_handles):
-                    try: self.bass.BASS_ChannelRemoveFX(self.stream, handle)
-                    except: pass
-                self._limiter_handles.clear()
+            self._limiter_applied = False
             return
-            
-        if self.fx_limit_handle == 0:
+
+        if not self.fx_limit_handle:
             self.fx_limit_handle = self._attach_fx_with_fallback(1, [BASS_FX_BFX_COMPRESSOR2], "limiter")
-        if self.fx_limit_handle:
-            self._limiter_handles.add(self.fx_limit_handle)
+        if not self.fx_limit_handle or self._limiter_applied:
+            return
         comp = BASS_BFX_COMPRESSOR2()
         comp.fGain = 0.0
         comp.fThreshold = -12.0
@@ -1077,7 +1054,7 @@ class AudioEngine(QObject):
         comp.fAttack = 10.0
         comp.fRelease = 200.0
         comp.lChannel = -1
-        self.bass_fx.BASS_FXSetParameters(self.fx_limit_handle, ctypes.byref(comp))
+        self._limiter_applied = bool(self.bass_fx.BASS_FXSetParameters(self.fx_limit_handle, ctypes.byref(comp)))
 
     # --- FUNCȚII NOI PENTRU KNOB-URI ---
     
@@ -1205,6 +1182,7 @@ class AudioEngine(QObject):
             return
 
         if is_bypassed:
+            self._applied_reverb = None
             if self.fx_reverb_handle:
                 try:
                     self.bass.BASS_ChannelRemoveFX(self.stream, self.fx_reverb_handle)
@@ -1220,6 +1198,9 @@ class AudioEngine(QObject):
         if self.fx_reverb_handle == 0:
             return
             
+        params = (damp, filter_val, fade, size, delay, predelay_mix)
+        if self._applied_reverb == params:
+            return
         active_fx = self._fx_type_ids.get("reverb", BASS_FX_BFX_FREEVERB)
         
         if active_fx == BASS_FX_BFX_FREEVERB:
@@ -1242,13 +1223,14 @@ class AudioEngine(QObject):
             
             rev.lMode = 0
             rev.lChannel = -1
-            self.bass_fx.BASS_FXSetParameters(self.fx_reverb_handle, ctypes.byref(rev))
         else:
             # Fallback Legacy
             rev = BASS_BFX_REVERB()
             rev.fLevel = float(max(0.0, min(8.0, (fade / 100.0) * 5.0)))
             rev.lDelay = int(math.pow(delay / 100.0, 1.5) * 1200)
-            self.bass_fx.BASS_FXSetParameters(self.fx_reverb_handle, ctypes.byref(rev))
+
+        ok = self.bass_fx.BASS_FXSetParameters(self.fx_reverb_handle, ctypes.byref(rev))
+        self._applied_reverb = params if ok else None
 
     def set_stereo_expand(self, value_0_to_100):
         """Control Stereo Expand doar prin Wider VST (fără fallback nativ)."""
@@ -1263,7 +1245,9 @@ class AudioEngine(QObject):
         if self.fx_vst_handle == 0:
             if self.stereo_expand_value <= 0.0:
                 return # Nu încărcăm VST-ul nou dacă setarea e pe 0 direct
-            self._ensure_wider_vst_loaded()
+            if self._ensure_wider_vst_loaded():
+                self._wider_inactive_logged = False
+                return
 
         if self.fx_vst_handle:
             self._wider_inactive_logged = False
@@ -1283,7 +1267,9 @@ class AudioEngine(QObject):
         if self.fx_vst_handle == 0:
             if self.stereo_expand_value <= 0.0:
                 return
-            self._ensure_wider_vst_loaded()
+            if self._ensure_wider_vst_loaded():
+                self._wider_inactive_logged = False
+                return
             
         if self.fx_vst_handle:
             self._wider_inactive_logged = False

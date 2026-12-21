@@ -31,7 +31,7 @@ if exist "Stava Player.spec" del /q "Stava Player.spec"
 ; --- ÎNCEPUT SCRIPT INNO SETUP ---
 [Setup]
 AppName=Stava Player
-AppVersion=1.7.0
+AppVersion=1.8.0
 DefaultDirName={autopf}\Stava Player
 DefaultGroupName=Stava Player
 OutputDir=.

@@ -40,7 +40,7 @@ class PlaybackController:
         self._preload.stop()
         self._playing = False
         try:
-            if not self.main.audio.load_and_play(filepath):
+            if not self.main.audio.load_and_play(filepath, before_start=self.main.apply_master_ui_state):
                 self._publish_state(False, 0)
                 return
             self._playing = True
@@ -117,9 +117,6 @@ class PlaybackController:
 
         total_sec = self.main.audio.get_raw_length()
         self.main.ui_player.update_timers(0, total_sec)
-
-        if self.main.audio.master_dsp_enabled:
-            self.main.apply_master_ui_state()
 
         if self.main.ui_playlist.view_mode == "queue" and self.main.ui_playlist.isVisible():
             self.handle_queue_request()
