@@ -5,6 +5,17 @@ class NavigationController:
     def __init__(self, main_window):
         self.main = main_window
         self.anim_manager = main_window.anim_manager
+        self._wave_fade = QTimer(main_window)
+        self._wave_fade.setSingleShot(True)
+        self._wave_fade.timeout.connect(self._fade_waveform_in_after_layout_transition)
+
+    def _switch_page(self, index):
+        stack = self.main.right_stack
+        target = stack.widget(index - 1)
+        if stack.isVisible():
+            self.anim_manager.animate_stack_switch(stack, stack.currentWidget(), target)
+        elif target:
+            stack.setCurrentWidget(target)
 
     def on_tab_changed(self, index):
         # Reset Playlist Dashboard daca apasam din nou pe tab.
@@ -13,31 +24,33 @@ class NavigationController:
             and self.main.right_stack.isVisible()
             and self.main.right_stack.currentWidget() == self.main.ui_playlist
         ):
+            self._switch_page(index)
+            self.main.bg_manager.update_background()
             self.main.ui_playlist.go_to_dashboard(reset_history=True)
             return
 
-        # Player Full <-> Mini: animam artwork-ul care isi schimba marimea.
-        # Reintram in aceeasi metoda (protejati de flag), ca restul logicii sa
-        # ramana exact la fel.
-        switching_player_size = (
-            (index == 0 and self.main.ui_player.current_mode == "MINI")
-            or (index != 0 and self.main.ui_player.current_mode == "FULL")
-        )
-        if switching_player_size and not getattr(self.anim_manager, '_in_artwork_resize', False):
-            self.anim_manager._in_artwork_resize = True
-            try:
-                self.anim_manager.animate_player_artwork_resize(lambda: self.on_tab_changed(index))
-            finally:
-                self.anim_manager._in_artwork_resize = False
+        if index and self.main.ui_player.current_mode == "MINI" and self.main.right_stack.isVisible():
+            self._switch_page(index)
+            self.main.bg_manager.update_background()
             return
 
-        updates_suspended = False
+        if index == 0:
+            self.anim_manager.cancel_stack_switch()
 
-        try:
-            switching_player_size = (
-                (index == 0 and self.main.ui_player.current_mode == "MINI")
-                or (index != 0 and self.main.ui_player.current_mode == "FULL")
+        if getattr(self.main, 'anim_group', None):
+            self.anim_manager._stop_previous_animation()
+
+        mode = "FULL" if index == 0 else "MINI"
+        if self.main.ui_player.current_mode != mode:
+            self.anim_manager.animate_player_artwork_resize(
+                lambda: self._apply_layout(index, switching_player_size=True)
             )
+        else:
+            self._apply_layout(index, switching_player_size=False)
+
+    def _apply_layout(self, index, switching_player_size):
+        updates_suspended = False
+        try:
             if switching_player_size:
                 self._prepare_waveform_for_layout_transition()
 
@@ -56,14 +69,13 @@ class NavigationController:
                 self.main.split_layout.setStretch(1, 0)
             else:
                 self.main.right_stack.show()
-                needs_layout_switch = self.main.ui_player.current_mode != "MINI"
 
-                self.main.ui_player.set_mode_mini(deferred_refresh=True)
+                self.main.ui_player.set_mode_mini(deferred_refresh=None)
 
                 self.main.split_layout.setStretch(0, 1)
                 self.main.split_layout.setStretch(1, 3)
 
-                if needs_layout_switch:
+                if switching_player_size:
                     total_w = self.main.content_area.width()
                     target_player_w = total_w // 4
                     self.main.ui_player.setFixedWidth(target_player_w)
@@ -84,35 +96,18 @@ class NavigationController:
                         art.setMinimumHeight(0)
                         art.setMaximumHeight(16777215)
 
-                target = None
-                if index == 1:
-                    target = getattr(self.main, "ui_eq", None) or getattr(self.main, "placeholder_eq", None)
-                elif index == 2:
-                    target = self.main.ui_playlist
-                elif index == 3:
-                    target = getattr(self.main, "ui_settings", None) or getattr(self.main, "placeholder_settings", None)
-
-                if self.main.right_stack.isVisible() and self.main.right_stack.currentWidget() != target:
-                    self.anim_manager.animate_stack_switch(
-                        self.main.right_stack,
-                        self.main.right_stack.currentWidget(),
-                        target,
-                    )
-                elif target:
-                    self.main.right_stack.setCurrentWidget(target)
+                self._switch_page(index)
 
             self.main.ui_player._force_layout_refresh()
             if self.main.ui_player.layout():
                 self.main.ui_player.layout().activate()
-
-            self._clear_player_transition_effects()
 
             self.main.setUpdatesEnabled(True)
             updates_suspended = False
             self.main.update()
             self.main.bg_manager.update_background()
             if switching_player_size:
-                QTimer.singleShot(120, self._fade_waveform_in_after_layout_transition)
+                self._wave_fade.start(120)
 
         except Exception as e:
             print(f"Nav Error: {e}")
@@ -120,11 +115,6 @@ class NavigationController:
         finally:
             if updates_suspended:
                 self.main.setUpdatesEnabled(True)
-            try:
-                if self.main.isVisible() and self.main.windowHandle() is not None:
-                    self.main.update()
-            except Exception:
-                pass
 
     def _clear_player_transition_effects(self):
         ui_player = getattr(self.main, "ui_player", None)

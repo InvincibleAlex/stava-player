@@ -1,7 +1,6 @@
-import os
-from PyQt6.QtWidgets import QGraphicsOpacityEffect, QApplication, QLabel, QWidget
-from PyQt6.QtCore import Qt, QPropertyAnimation, QEasingCurve, QRect, QPoint, QParallelAnimationGroup, QTimer, QCoreApplication
-from PyQt6.QtGui import QPixmap, QIcon
+from PyQt6.QtWidgets import QGraphicsOpacityEffect
+from PyQt6.QtCore import QPropertyAnimation, QEasingCurve, QRect, QPoint, QParallelAnimationGroup, QCoreApplication
+from PyQt6.QtGui import QPixmap
 
 from .overlay import TransitionOverlay
 
@@ -15,6 +14,8 @@ class AnimationManager:
         self.main = main_window
         self.speed_move = 350
         self.set_fade_speed(self.DEFAULT_FADE_SPEED_MS)
+        self._stack_fade = None
+        self._stack_target = None
         self._overlays = [] # Păstrăm referințe pentru cleanup
         self._effects_targets = [] # Widget-uri care au primit efecte grafice
 
@@ -196,8 +197,8 @@ class AnimationManager:
             
             self.main.anim_group = None
             
-        # Curățăm overlay-urile rămase de la animația întreruptă
-        self._cleanup()
+        if self._effects_targets or self._overlays:
+            self._cleanup()
 
     def animate_player_artwork_resize(self, rebuild_fn):
         """ Artwork-ul isi schimba animat marimea cand Player-ul trece intre
@@ -243,8 +244,8 @@ class AnimationManager:
             start_rect = QRect(carried_overlay.geometry())
         else:
             start_rect = self.get_global_rect(lbl_art) if lbl_art else None
-        pixmap = None
-        if lbl_art:
+        pixmap = getattr(ui_player, 'current_artwork_pixmap', None)
+        if lbl_art and not pixmap:
             if getattr(lbl_art, 'image_data', None):
                 pixmap = QPixmap.fromImage(lbl_art.image_data)
             else:
@@ -481,43 +482,49 @@ class AnimationManager:
         self.main.anim_group.finished.connect(self._cleanup)
         self.main.anim_group.start()
 
+    def cancel_stack_switch(self):
+        if self._stack_fade:
+            self._stack_fade.stop()
+            self._stack_fade.deleteLater()
+            self._stack_fade = None
+            self.main.right_stack.setGraphicsEffect(None)
+        self._stack_target = None
+
     def animate_stack_switch(self, stack, old_widget, new_widget):
-        """ Animație Fade Out -> Switch -> Fade In pentru tab-uri """
-        self._stop_previous_animation() # 🔥 STOP & CLEANUP
-        if not old_widget or not new_widget: return
-        
-        # 1. Fade Out Old
-        self.main.anim_group = QParallelAnimationGroup()
-        self._add_fade_anim(self.main.anim_group, old_widget, 1.0, 0.0, self.STACK_FADE_OUT_MS)
-        
-        def after_fade_out():
-            # 🔥 FIX: Pre-ascundem noul widget ÎNAINTE de switch pentru a preveni
-            # flash-ul vizual cauzat de recalcularea layout-ului în showEvent.
-            enter_eff = QGraphicsOpacityEffect(new_widget)
-            enter_eff.setOpacity(0.0)
-            new_widget.setGraphicsEffect(enter_eff)
-            self._effects_targets.append(new_widget)
+        if not new_widget:
+            return
+        target_index = stack.indexOf(new_widget)
+        if self._stack_target == target_index:
+            return
+        if not self._stack_fade:
+            if old_widget is new_widget:
+                return
+            effect = QGraphicsOpacityEffect(stack)
+            effect.setOpacity(1.0)
+            stack.setGraphicsEffect(effect)
+            self._stack_fade = QPropertyAnimation(effect, b"opacity", stack)
+            self._stack_fade.finished.connect(self._finish_stack_phase)
 
-            # 2. Switch Page (showEvent se declanșează aici, dar widget-ul e invizibil)
-            stack.setCurrentWidget(new_widget)
-            old_widget.setGraphicsEffect(None) # Cleanup old
+        # Schimbăm destinația fără a reporni un fade-out deja în curs.
+        self._stack_target = target_index
+        self._fade_stack_to(1.0 if old_widget is new_widget else 0.0)
 
-            if hasattr(new_widget, 'prepare_for_show'):
-                new_widget.prepare_for_show()
-            
-            # 3. Fade In New (reutilizăm efectul pre-aplicat)
-            self.main.anim_group = QParallelAnimationGroup()
-            self._add_anim(self.main.anim_group, enter_eff, b"opacity", 0.0, 1.0, self.STACK_FADE_IN_MS)
-            
-            def after_fade_in():
-                new_widget.setGraphicsEffect(None) # Cleanup new
-                # Deferred scroll restore after graphics effect cleanup settles
-                if hasattr(new_widget, '_deferred_scroll_restore'):
-                    saved = getattr(new_widget, '_scroll_on_hide', 0)
-                    QTimer.singleShot(0, lambda: new_widget._deferred_scroll_restore(saved))
-                
-            self.main.anim_group.finished.connect(after_fade_in)
-            self.main.anim_group.start()
-            
-        self.main.anim_group.finished.connect(after_fade_out)
-        self.main.anim_group.start()
+    def _fade_stack_to(self, end):
+        anim = self._stack_fade
+        if anim.state() == QPropertyAnimation.State.Running and anim.endValue() == end:
+            return
+        anim.stop()
+        start = anim.targetObject().opacity()
+        duration = self.STACK_FADE_IN_MS if end else self.STACK_FADE_OUT_MS
+        anim.setStartValue(start)
+        anim.setEndValue(end)
+        anim.setDuration(max(1, round(duration * abs(end - start))))
+        anim.start()
+
+    def _finish_stack_phase(self):
+        if self._stack_fade.endValue() == 0:
+            # showEvent din Playlist stabilizează deja layout-ul și scroll-ul.
+            self.main.right_stack.setCurrentIndex(self._stack_target)
+            self._fade_stack_to(1.0)
+        else:
+            self.cancel_stack_switch()

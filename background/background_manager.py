@@ -35,6 +35,7 @@ class BackgroundManager:
         self.bg_label.setScaledContents(True) # Asigură că imaginea umple tot spațiul
         self.bg_label.show()  # Ne asigurăm că e vizibil
         
+        self._background_key = None
         self.anim_group = None
         self.transition_overlay = None
 
@@ -52,7 +53,9 @@ class BackgroundManager:
         if current_theme != "Default":
             colors = themes.THEME_PALETTES.get(current_theme, themes.THEME_PALETTES["Default"])
             bg_color = colors.get("BACKGROUND", "#121212")
-            # Aplicăm tranziția către culoarea solidă (fără pixmap)
+            if self._background_key == bg_color:
+                return
+            self._background_key = bg_color
             self._animate_transition(None, fallback_color=bg_color)
             return
 
@@ -63,7 +66,11 @@ class BackgroundManager:
         if self.main.navbar.currentIndex() == 2 and self.playlist_context_pixmap:
             target_pixmap = self.playlist_context_pixmap
 
-        # Folosim Generatorul pentru a obține QPixmap-ul procesat
+        size = self.main.size()
+        key = (target_pixmap.cacheKey(), size) if target_pixmap and not target_pixmap.isNull() else "#121212"
+        if key == self._background_key:
+            return
+        self._background_key = key
         new_pixmap = BackgroundGenerator.get_background_pixmap(target_pixmap, self.main.size())
 
         # 4. Executăm tranziția

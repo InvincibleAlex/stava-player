@@ -552,18 +552,13 @@ class PlayerTab(QWidget):
         for w in widgets_to_save: w.setParent(None)
 
     def _force_layout_refresh(self):
-        """ 🔥 FIX: Forțează recalcularea geometriei pentru containerul de Artwork """
-        if self.artwork_container:
-            # Forțăm widget-ul să-și recalculeze aspect ratio
-            self.artwork_container.updateGeometry()
-            # Forțăm redesenarea
-            self.artwork_container.repaint()
-            
-            # Opțional: Dacă tot face figuri, un resize +/- 1 pixel de obicei rezolvă orice glitch QT
-            w = self.artwork_container.width()
-            h = self.artwork_container.height()
-            self.artwork_container.resize(w + 1, h)
-            self.artwork_container.resize(w, h)
+        art = self.artwork_container
+        if art and art.width() > 0:
+            if art.height() != art.width():
+                art.setFixedHeight(art.width())
+            if art.layout():
+                art.layout().activate()
+            art.update()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -808,7 +803,6 @@ class PlayerTab(QWidget):
             PlayerLayoutManager.setup_full_layout(self)
             self.current_mode = "FULL"
             self.update_theme_colors(self.current_colors, self.current_icon_color)
-            self._force_layout_refresh()
             self._force_layout_refresh()
         finally:
             self.setUpdatesEnabled(True)
