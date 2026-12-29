@@ -29,6 +29,9 @@ class ScrollingLabel(QLabel):
         self._timer.stop()
         self.update()
 
+    def minimumSizeHint(self):
+        return QSize(0, super().minimumSizeHint().height())
+
     def sizeHint(self):
         fm = self.fontMetrics()
         w = fm.horizontalAdvance(self.text())

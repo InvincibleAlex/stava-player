@@ -201,8 +201,7 @@ class PlayerTab(QWidget):
         tp_layout.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         
         self.lbl_title = ScrollingLabel("STAVA Player") # 🔥 FOLOSIM SCROLLING LABEL
-        # 🔥 FIX: Folosim Minimum pentru a forța layout-ul să respecte lățimea textului (până la max)
-        sp_lbl = QSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Preferred)
+        sp_lbl = QSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
         sp_lbl.setRetainSizeWhenHidden(True) # 🔥 FIX: Și textul își păstrează locul
         self.lbl_title.setSizePolicy(sp_lbl)
         self.lbl_title.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
@@ -218,7 +217,7 @@ class PlayerTab(QWidget):
         ap_layout.setContentsMargins(10, 0, 10, 0)
         ap_layout.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
 
-        self.lbl_artist = QLabel("Welcome")
+        self.lbl_artist = ScrollingLabel("Welcome")
         self.lbl_artist.setSizePolicy(sp_lbl) # Refolosim politica
         self.lbl_artist.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         ap_layout.addWidget(self.lbl_artist)
@@ -551,7 +550,19 @@ class PlayerTab(QWidget):
         ]
         for w in widgets_to_save: w.setParent(None)
 
+    def _fit_mini_artwork(self):
+        if self.current_mode != "MINI" or not self.content_widget:
+            return
+        layout = self.content_widget.layout()
+        margins = layout.contentsMargins()
+        available = self.height() - margins.top() - margins.bottom()
+        for index in range(1, layout.count()):
+            available -= layout.itemAt(index).minimumSize().height() + layout.spacing()
+        art = self.artwork_container
+        art.setMaximumWidth(max(1, available))
+
     def _force_layout_refresh(self):
+        self._fit_mini_artwork()
         art = self.artwork_container
         if art and art.width() > 0:
             if art.height() != art.width():
@@ -562,6 +573,7 @@ class PlayerTab(QWidget):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        self._fit_mini_artwork()
         self.lbl_title.setMaximumWidth(int(self.width() * 0.8))
         if self.current_mode == "FULL" and self.artwork_container:
             self._update_artwork_width()
@@ -593,8 +605,7 @@ class PlayerTab(QWidget):
                     full_layout.setStretch(1, 1)
 
             elif self.current_mode == "MINI":
-                self.artwork_container.setMinimumWidth(max(120, int(170 * z)))
-                self.artwork_container.setMinimumHeight(max(120, int(170 * z)))
+                self.artwork_container.setMinimumWidth(0)
 
                 if self.content_widget and self.content_widget.layout():
                     mini_layout = self.content_widget.layout()
@@ -729,6 +740,7 @@ class PlayerTab(QWidget):
                     if isinstance(w, MultiStateButton):
                         w.resize_button(btn_size)
                         
+            self._fit_mini_artwork()
             return
 
         if self.current_mode != "FULL": return

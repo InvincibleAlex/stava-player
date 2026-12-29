@@ -3,7 +3,7 @@
 [Setup]
 AppId={{6CC2F0A0-0D3A-4F40-94CF-6E3A4E9E56A1}
 AppName=STAVA Player
-AppVersion=2.0.0
+AppVersion=2.0.1
 AppPublisher=STAVA
 DefaultDirName={autopf}\STAVA Player
 DefaultGroupName=STAVA Player

@@ -310,7 +310,6 @@ class EqTab(QWidget):
         self.icons_dir = os.path.join(base_dir, 'icons')
         self.freqs_float = [] # Stocăm frecvențele calculate (Hz)
         self.freqs_str = []   # Stocăm etichetele (ex: "1k")
-        self.is_horizontal_layout = False # False = Slidere Verticale (Standard), True = Slidere Orizontale (Listă)
         self.current_band_count = 10
         self.global_zoom = 1.0
         self.current_colors = {}
@@ -683,20 +682,7 @@ class EqTab(QWidget):
 
         self.slider_preamp.setMinimumHeight(max(20, int(30 * z)))
 
-        for slider in getattr(self, 'sliders', []):
-            if slider.orientation() == Qt.Orientation.Horizontal:
-                slider.setFixedHeight(max(20, int(30 * z)))
-            else:
-                slider.setMinimumHeight(max(24, int(40 * z)))
-
-        if self.bands_widget:
-            for lbl in self.bands_widget.findChildren(QLabel):
-                cur = lbl.styleSheet() or ""
-                if "font-size" in cur:
-                    if "font-weight: bold" in cur:
-                        lbl.setStyleSheet(f"font-size: {max(12, int(15 * z))}px; font-weight: bold;")
-                    else:
-                        lbl.setStyleSheet(f"font-size: {max(11, int(13 * z))}px;")
+        self._size_band_labels()
 
         for knob in self.findChildren(AudioKnob):
             knob.set_zoom_factor(z)
@@ -806,26 +792,30 @@ class EqTab(QWidget):
         # Notă: Label-urile din loop (benzile) moștenesc culoarea din QWidget global, 
         # dar le putem forța dacă e nevoie. Momentan le lăsăm să moștenească FG.
 
+    def _size_band_labels(self):
+        # Leave room for both labels and the horizontal bar on dense equalizers.
+        label_height = max(18, int(18 * self.global_zoom))
+        for label in self.bands_widget.findChildren(QLabel):
+            label.setFixedHeight(label_height)
+            label.setStyleSheet(f"font-size: {max(11, int(13 * self.global_zoom))}px;")
+        bar = self.scroll_area.horizontalScrollBar().sizeHint().height()
+        self.scroll_area.setMinimumHeight(10 + 28 + 2 * label_height + bar)
+
     def regenerate_bands(self, count):
         """ Regenerează sliderele EQ pentru un număr dat de benzi """
+        if getattr(self, "sliders", None) and count == len(self.sliders):
+            return
         self.current_band_count = count
         
         # 1. Creăm un nou container pentru benzi
         new_widget = QWidget()
         new_widget.setStyleSheet("background: transparent;")
         
-        if self.is_horizontal_layout:
-            # Mod COMPACT: Listă verticală cu slidere orizontale
-            self.bands_layout = QVBoxLayout(new_widget)
-            self.bands_layout.setSpacing(10)
-            self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-            self.scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        else:
-            # Mod STANDARD: Rând orizontal cu slidere verticale
-            self.bands_layout = QHBoxLayout(new_widget)
-            self.bands_layout.setSpacing(2)
-            self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-            self.scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        # Changing the viewport must never rebuild sliders or reset their values.
+        self.bands_layout = QHBoxLayout(new_widget)
+        self.bands_layout.setSpacing(2)
+        self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
         self.bands_layout.setContentsMargins(5, 5, 5, 5)
 
@@ -859,85 +849,40 @@ class EqTab(QWidget):
         for i, (freq_val, freq_lbl) in enumerate(zip(self.freqs_float, self.freqs_str)):
             band_wrapper = QWidget()
             
-            if self.is_horizontal_layout:
-                # --- LAYOUT ORIZONTAL (Compact) ---
-                # [Freq Label] [Slider Orizontal] [Value Label]
-                container = QHBoxLayout(band_wrapper)
-                container.setContentsMargins(0, 0, 0, 0)
-                container.setSpacing(10)
-                
-                lbl_freq = QLabel(freq_lbl)
-                lbl_freq.setFixedWidth(46)
-                lbl_freq.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-                lbl_freq.setStyleSheet("font-size: 15px; font-weight: bold;")
+            band_wrapper.setMinimumWidth(32)
+            band_wrapper.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
-                slider = EqBandSlider(Qt.Orientation.Horizontal)
-                slider.setRange(-24, 24)
-                slider.setValue(0)
-                slider.setFixedHeight(30)
+            container = QVBoxLayout(band_wrapper)
+            container.setContentsMargins(0, 0, 0, 0)
+            container.setSpacing(0)
 
-                lbl_val = QLabel("0")
-                lbl_val.setFixedWidth(34)
-                lbl_val.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-                lbl_val.setStyleSheet("font-size: 13px;")
-                
-                slider._lbl_val_ref = lbl_val
-                container.addWidget(lbl_freq)
-                container.addWidget(slider)
-                container.addWidget(lbl_val)
-                
-            else:
-                # --- LAYOUT VERTICAL (Standard) ---
-                # [Slider Vertical]
-                # [Freq Label]
-                # [Value Label]
-                band_wrapper.setMinimumWidth(52)
-                band_wrapper.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-                
-                container = QVBoxLayout(band_wrapper)
-                container.setContentsMargins(0, 0, 0, 0)
-                container.setSpacing(0)
+            slider = EqBandSlider(Qt.Orientation.Vertical)
+            slider.setRange(-24, 24)
+            slider.setValue(0)
+            slider.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
+            slider.setMinimumHeight(28)
 
-                slider = EqBandSlider(Qt.Orientation.Vertical)
-                slider.setRange(-24, 24)
-                slider.setValue(0)
-                slider.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
-                slider.setMinimumHeight(40)
-                
-                lbl_freq = QLabel(freq_lbl)
-                lbl_freq.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                lbl_freq.setStyleSheet("font-size: 13px;")
-                lbl_freq.setFixedHeight(18)
+            lbl_freq = QLabel(freq_lbl)
+            lbl_freq.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-                lbl_val = QLabel("0")
-                lbl_val.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                lbl_val.setStyleSheet("font-size: 13px;")
-                lbl_val.setFixedHeight(18)
-                
-                slider._lbl_val_ref = lbl_val
-                container.addWidget(slider)
-                container.addWidget(lbl_freq)
-                container.addWidget(lbl_val)
+            lbl_val = QLabel("0")
+            lbl_val.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+            slider._lbl_val_ref = lbl_val
+            container.addWidget(slider)
+            container.addWidget(lbl_freq)
+            container.addWidget(lbl_val)
 
             # Conectare semnale
             slider.valueChanged.connect(lambda val, l=lbl_val: l.setText(f"{val/2:g}"))
             
-            # 🔥 FIX: Eliminăm `.repaint()` și folosim un timer (throttle) 
-            # pentru a lăsa UI-ul să deseneze mânerul slider-ului fluent în timpul tragerii
-            def on_slider_drag(val, idx=i, s=slider):
-                if hasattr(s, '_throttle_timer'):
-                    s._throttle_timer.stop()
-                    s._throttle_timer.deleteLater()
-                
-                t = QTimer()
-                t.setSingleShot(True)
-                t.setInterval(12) # ~80 FPS - Oferă interfeței timp să animeze slider-ul
-                t.timeout.connect(lambda: self.band_changed.emit(idx, s.value()/2))
-                t.timeout.connect(self.update_visualizer_eq)
-                t.start()
-                s._throttle_timer = t
-                
-            slider.valueChanged.connect(on_slider_drag)
+            # Keep each pending update tied to its slider's lifetime.
+            timer = QTimer(slider)
+            timer.setSingleShot(True)
+            timer.setInterval(12)
+            timer.timeout.connect(lambda idx=i, s=slider: self.band_changed.emit(idx, s.value() / 2))
+            timer.timeout.connect(self.update_visualizer_eq)
+            slider.valueChanged.connect(lambda _, t=timer: t.start())
 
             self.bands_layout.addWidget(band_wrapper)
             self.sliders.append(slider)
@@ -945,6 +890,7 @@ class EqTab(QWidget):
         # Setăm noul widget în ScrollArea
         self.scroll_area.setWidget(new_widget)
         self.bands_widget = new_widget
+        self._size_band_labels()
         self.update_visualizer_eq() # Forțăm update-ul la inițializare
 
     def _apply_master_visual(self, checked):
@@ -1262,14 +1208,3 @@ class EqTab(QWidget):
         real_val = value / 2.0
         self.lbl_pre_val.setText(f"{real_val:g}")
         self.preamp_changed.emit(real_val)
-
-    def resizeEvent(self, event):
-        # 🔥 FIX: Nu regenerăm benzile dacă tab-ul nu e vizibil (ex: în timpul tranziției)
-        if not self.isVisible(): return
-
-        # Dacă lățimea scade sub 700px, trecem pe layout orizontal (listă)
-        should_be_horizontal = self.width() < 700
-        if should_be_horizontal != self.is_horizontal_layout:
-            self.is_horizontal_layout = should_be_horizontal
-            self.regenerate_bands(self.current_band_count)
-        super().resizeEvent(event)

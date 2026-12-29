@@ -338,8 +338,7 @@ class MainApp(QMainWindow):
         self._display_refresh = QTimer(self)
         self._display_refresh.setSingleShot(True)
         self._display_refresh.timeout.connect(self._screen_changed)
-        if self.windowHandle():
-            self.windowHandle().screenChanged.connect(lambda _: self._display_refresh.start(0))
+        self._display_window = None
         self._sync_display_state()
 
     def set_refresh_interval(self, value):
@@ -376,6 +375,7 @@ class MainApp(QMainWindow):
             self._display_hidden = hidden
             self.bg_manager.set_suspended(hidden)
             self.ui_player.lbl_title.set_suspended(hidden)
+            self.ui_player.lbl_artist.set_suspended(hidden)
             if not hidden:
                 if self.audio.stream and self.audio.state() == 3:
                     position, _ = self.audio.get_position_info()
@@ -385,6 +385,10 @@ class MainApp(QMainWindow):
 
     def showEvent(self, event):
         super().showEvent(event)
+        window = self.windowHandle()
+        if window and window is not self._display_window:
+            self._display_window = window
+            window.screenChanged.connect(lambda _: self._display_refresh.start(0))
         self._sync_display_state()
 
     def hideEvent(self, event):
@@ -495,6 +499,10 @@ class MainApp(QMainWindow):
                     elif ',' in saved_bands:
                         saved_bands = [x.strip() for x in saved_bands.split(',') if x.strip()]
                 if isinstance(saved_bands, (list, tuple)):
+                    count = len(saved_bands)
+                    if 5 <= count <= 31 and count != len(self.ui_eq.sliders):
+                        self.ui_eq.regenerate_bands(count)
+                        self.ui_settings.knob_bands.setValue(count)
                     for i, val in enumerate(saved_bands):
                         if i < len(self.ui_eq.sliders):
                             self.ui_eq.sliders[i].setValue(int(float(val)))
